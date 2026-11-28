@@ -252,7 +252,7 @@ private:
     HWND files_heading_ = nullptr, files_hint_ = nullptr, path_ = nullptr, add_ = nullptr, list_ = nullptr;
     HWND remove_ = nullptr, accept_ = nullptr, detail_ = nullptr;
     HWND platform_warning_ = nullptr;  // D37.9: platforms that differ in the next list
-    int platform_lines_ = 0;
+    std::wstring platform_text_;  // empty: no warning
     void update_platform_warning();
     HWND steps_heading_ = nullptr;
     std::array<HWND, kSteps> dots_{}, step_titles_{}, step_details_{};
@@ -395,7 +395,8 @@ void Publisher::create_controls() {
     accept_ = make(L"BUTTON", L"I compared its SHA-256 by hand and it matches", WS_TABSTOP | BS_AUTOCHECKBOX | WS_DISABLED,
                    IdAccept, font_.get());
     detail_ = make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, IdDetail, font_.get());
-    platform_warning_ = label(L"", font_.get());
+    platform_warning_ = make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, -1, font_.get());
+    SendMessageW(platform_warning_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(8), px(8)));
     ShowWindow(platform_warning_, SW_HIDE);
 
     steps_heading_ = label(L"Publish", heading_.get());
@@ -468,8 +469,23 @@ void Publisher::layout() {
     const int detail_h = px(54);
     const int bottom_row = body_bottom - px(12) - px(30);
     const int list_top = body_top + px(84);
-    // D37.9: the warning, when platforms differ, between the list and the detail.
-    const int warning_h = platform_lines_ > 0 ? px(10) + platform_lines_ * px(19) : 0;
+    // D37.9: the warning, when platforms differ, between the list and the
+    // detail: as tall as its text at this width, at most 7 lines (it
+    // scrolls), and never squeezing the list below 80 px.
+    int warning_h = 0;
+    if (!platform_text_.empty()) {
+        HDC dc = GetDC(hwnd_);
+        HGDIOBJ old = SelectObject(dc, font_.get());
+        RECT tr{0, 0, std::max(fw - px(16) - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_), px(100)), 0};
+        DrawTextW(dc, platform_text_.c_str(), -1, &tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        TEXTMETRICW tm{};
+        GetTextMetricsW(dc, &tm);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd_, dc);
+        const int line = tm.tmHeight + tm.tmExternalLeading;
+        const int room = std::max(0, bottom_row - detail_h - px(16) - list_top - px(80));
+        warning_h = std::min({static_cast<int>(tr.bottom) + px(10), 7 * line + px(10), room});
+    }
     const int list_bottom = bottom_row - detail_h - px(8) - (warning_h > 0 ? warning_h + px(8) : 0);
     put(list_, fx, list_top, fw, list_bottom - list_top);
     if (warning_h > 0) {
@@ -913,24 +929,22 @@ void Publisher::update_platform_warning() {
         paths.push_back(f.path);
     }
     const auto gaps = mt::platform_gaps(paths);
-    const int lines = gaps.empty() ? 0 : static_cast<int>(gaps.size()) + 3;  // the last line may wrap
+    std::wstring text;
     if (!gaps.empty()) {
-        std::wstring text = L"Platforms differ in " + std::to_wstring(gaps.size()) +
-                            L" series" +
-                            L": FloServer on one platform would get another version.";
+        text = L"Platforms differ in " + std::to_wstring(gaps.size()) +
+               L" series: FloServer on one platform would get another version.";
         for (const mt::PlatformGap& g : gaps) {
-            text += L"\r\n    " + widen(g.text) + L" (add " + widen(g.add) + L")";
+            text += L"\r\n    " + widen(g.text) + L" (" + widen(g.fix) + L")";
         }
         text += L"\r\nCheck for updates… adds Windows files and our released Linux builds; a Linux build not "
                 L"released yet needs the floserver-runtimes workflow first.";
-        SetWindowTextW(platform_warning_, text.c_str());
     }
-    ShowWindow(platform_warning_, gaps.empty() ? SW_HIDE : SW_SHOW);
-    if (lines != platform_lines_) {
-        platform_lines_ = lines;
+    if (text != platform_text_) {
+        platform_text_ = text;
+        SetWindowTextW(platform_warning_, text.c_str());
+        ShowWindow(platform_warning_, text.empty() ? SW_HIDE : SW_SHOW);
         layout();
     }
-    InvalidateRect(platform_warning_, nullptr, TRUE);
 }
 
 void Publisher::update_row(int row) {
@@ -1568,43 +1582,6 @@ void Publisher::publish() {
                     L"Not published", MB_OK | MB_ICONWARNING);
         return;
     }
-    // D37.9 (Q6): platforms that differ are asked about, not refused (a
-    // Windows security fix may go out before the Linux build is ready).
-    {
-        std::vector<std::string> paths;
-        paths.reserve(files_.size());
-        for (const mt::PublishFile& f : files_) {
-            paths.push_back(f.path);
-        }
-        if (const auto gaps = mt::platform_gaps(paths); !gaps.empty()) {
-            std::wstring lines;
-            for (const mt::PlatformGap& g : gaps) {
-                lines += (lines.empty() ? L"" : L"\n") + widen(g.text);
-            }
-            const std::wstring body = lines + L"\n\nEach platform gets the version listed for it. Publish anyway, for "
-                                              L"example to get a security fix out before the other build is ready?";
-            const std::array<TASKDIALOG_BUTTON, 2> buttons = {{{IDOK, L"Publish anyway"}, {IDCANCEL, L"Cancel"}}};
-            TASKDIALOGCONFIG tdc{};
-            tdc.cbSize = sizeof(tdc);
-            tdc.hwndParent = hwnd_;
-            tdc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-            tdc.pszWindowTitle = L"FloServer Publisher";
-            tdc.pszMainIcon = TD_WARNING_ICON;
-            tdc.pszMainInstruction = L"Publish with platforms that differ?";
-            tdc.pszContent = body.c_str();
-            tdc.cButtons = static_cast<UINT>(buttons.size());
-            tdc.pButtons = buttons.data();
-            tdc.nDefaultButton = IDCANCEL;
-            int pressed = IDCANCEL;
-            if (FAILED(TaskDialogIndirect(&tdc, &pressed, nullptr, nullptr))) {
-                pressed = MessageBoxW(hwnd_, (L"Publish with platforms that differ?\n\n" + body).c_str(),
-                                      L"FloServer Publisher", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
-            }
-            if (pressed != IDOK || busy_ || live_busy_) {
-                return;
-            }
-        }
-    }
     // Two different lists must never share a sequence number.
     if (signed_sequence_ > live_->sequence) {
         MessageBoxW(hwnd_,
@@ -1644,6 +1621,45 @@ void Publisher::publish() {
         choose_key();
         if (key_file_.empty()) {
             return;
+        }
+    }
+    // D37.9 (Q6): platforms that differ are asked about, not refused (a
+    // Windows security fix may go out before the Linux build is ready).
+    // Asked last, after the refusals and the other questions, so the list
+    // it shows is the one that gets signed.
+    {
+        std::vector<std::string> paths;
+        paths.reserve(files_.size());
+        for (const mt::PublishFile& f : files_) {
+            paths.push_back(f.path);
+        }
+        if (const auto gaps = mt::platform_gaps(paths); !gaps.empty()) {
+            std::wstring lines;
+            for (const mt::PlatformGap& g : gaps) {
+                lines += (lines.empty() ? L"" : L"\n") + widen(g.text);
+            }
+            const std::wstring body = lines + L"\n\nEach platform gets the version listed for it. Publish anyway, for "
+                                              L"example to get a security fix out before the other build is ready?";
+            const std::array<TASKDIALOG_BUTTON, 2> buttons = {{{IDOK, L"Publish anyway"}, {IDCANCEL, L"Cancel"}}};
+            TASKDIALOGCONFIG tdc{};
+            tdc.cbSize = sizeof(tdc);
+            tdc.hwndParent = hwnd_;
+            tdc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+            tdc.pszWindowTitle = L"FloServer Publisher";
+            tdc.pszMainIcon = TD_WARNING_ICON;
+            tdc.pszMainInstruction = L"Publish with platforms that differ?";
+            tdc.pszContent = body.c_str();
+            tdc.cButtons = static_cast<UINT>(buttons.size());
+            tdc.pButtons = buttons.data();
+            tdc.nDefaultButton = IDCANCEL;
+            int pressed = IDCANCEL;
+            if (FAILED(TaskDialogIndirect(&tdc, &pressed, nullptr, nullptr))) {
+                pressed = MessageBoxW(hwnd_, (L"Publish with platforms that differ?\n\n" + body).c_str(),
+                                      L"FloServer Publisher", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+            }
+            if (pressed != IDOK || busy_ || live_busy_) {
+                return;
+            }
         }
     }
     // Asked again: Clean up may have started while a prompt was open.

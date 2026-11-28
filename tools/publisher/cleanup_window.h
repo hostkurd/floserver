@@ -51,7 +51,7 @@ public:
 
 private:
     // What happened to a row in this window's last run.
-    enum class Outcome : std::uint8_t { None, Working, Deleted, Skipped, Failed };
+    enum class Outcome : std::uint8_t { None, Queued, Working, Deleted, Skipped, Failed };
 
     static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp);
@@ -90,6 +90,7 @@ private:
     std::vector<std::size_t> version_of_;                  // file -> its version
     std::vector<Outcome> outcome_;                         // per file
     std::vector<std::wstring> outcome_text_;               // per file: its problem
+    std::vector<bool> deleted_now_;                        // per file: deleted in the last run
     std::thread worker_;
     std::atomic<bool> cancel_{false};
     bool checking_ = false;

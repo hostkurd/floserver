@@ -438,19 +438,33 @@ void CleanupWindow::checked(CleanupCheck& found) {
         set_buttons();
         return;
     }
+    // Every file in exactly one version, or nothing is offered.
+    std::vector<int> seen(found.plan.rows.size(), 0);
+    bool sound = true;
+    for (const mt::CleanupVersion& ver : found.plan.versions) {
+        sound = sound && !ver.files.empty();
+        for (const std::size_t f : ver.files) {
+            sound = sound && f < seen.size() && ++seen[f] == 1;
+        }
+    }
+    sound = sound && std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; });
+    if (!sound) {
+        set_text(status_, L"Nothing is offered: the plan's versions don't match its files (a bug; please report it).");
+        set_buttons();
+        return;
+    }
     rows_ = std::move(found.plan.rows);
     versions_ = std::move(found.plan.versions);
     version_of_.assign(rows_.size(), 0);
     for (std::size_t v = 0; v < versions_.size(); ++v) {
         for (const std::size_t f : versions_[v].files) {
-            if (f < rows_.size()) {
-                version_of_[f] = v;
-                rows_[f].ticked = versions_[v].ticked;
-            }
+            version_of_[f] = v;
+            rows_[f].ticked = versions_[v].ticked;
         }
     }
     outcome_.assign(rows_.size(), Outcome::None);
     outcome_text_.assign(rows_.size(), std::wstring());
+    deleted_now_.assign(rows_.size(), false);
     fill();
     std::wstring status = L"Read R2 (" + files_text(found.plan.objects) + L", " + size_text(found.plan.bytes) +
                           L") and " + std::to_wstring(found.plan.saved) +
@@ -508,8 +522,9 @@ std::wstring CleanupWindow::version_text(std::size_t v, COLORREF* color) const {
                 problem = L"Not deleted: " + outcome_text_[f];
             }
             break;
+        case Outcome::Queued:
         case Outcome::Working:
-            working = true;
+            working = true;  // still to come in this run (sources go last)
             break;
         case Outcome::None:
             break;
@@ -583,7 +598,7 @@ void CleanupWindow::ticks_changed() {
 }
 
 void CleanupWindow::tick_all(bool ticked) {
-    if (checking_ || deleting_) {
+    if (checking_ || deleting_ || prompting_) {
         return;
     }
     for (std::size_t v = 0; v < versions_.size(); ++v) {
@@ -602,7 +617,11 @@ void CleanupWindow::update_summary() {
     for (std::size_t v = 0; v < versions_.size(); ++v) {
         const mt::CleanupVersion& ver = versions_[v];
         const bool gone = !tickable(v) && ver.kind != mt::CleanupKind::Kept;
-        whole += gone ? 1U : 0U;
+        // Whole: every file is gone, and this run took the last of them.
+        whole += gone && std::any_of(ver.files.begin(), ver.files.end(),
+                                     [this](std::size_t f) { return f < deleted_now_.size() && deleted_now_[f]; })
+                     ? 1U
+                     : 0U;
         if (gone) {
             continue;
         }
@@ -741,11 +760,15 @@ void CleanupWindow::delete_selected() {
     ran_ = false;
     run_total_ = picked.size();
     run_done_ = 0;
+    deleted_now_.assign(rows_.size(), false);
     for (std::size_t i = 0; i < outcome_.size(); ++i) {
         if (outcome_[i] != Outcome::Deleted) {
             outcome_[i] = Outcome::None;
             outcome_text_[i].clear();
         }
+    }
+    for (const std::size_t f : picked) {
+        outcome_[f] = Outcome::Queued;
     }
     for (std::size_t v = 0; v < versions_.size(); ++v) {
         refresh_row(v);
@@ -891,6 +914,7 @@ void CleanupWindow::step(const CleanupStep& s) {
         outcome_[s.row] = Outcome::Deleted;
         outcome_text_[s.row].clear();
         rows_[s.row].ticked = false;
+        deleted_now_[s.row] = true;
     } else {
         outcome_[s.row] = s.skipped ? Outcome::Skipped : Outcome::Failed;
         outcome_text_[s.row] = widen(s.problem);
@@ -904,6 +928,15 @@ void CleanupWindow::step(const CleanupStep& s) {
 
 void CleanupWindow::ran(const CleanupRun& run) {
     deleting_ = false;
+    // Files the run never reached (it stopped before them, or never began).
+    for (Outcome& o : outcome_) {
+        if (o == Outcome::Queued || o == Outcome::Working) {
+            o = Outcome::None;
+        }
+    }
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        refresh_row(v);
+    }
     if (!run.error.empty()) {
         set_text(status_, (L"Nothing deleted: " + widen(run.error) + L".").c_str());
         set_buttons();
@@ -1036,7 +1069,11 @@ LRESULT CleanupWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
         // D37.8: hovering a version lists its files.
         if (nm->hwndFrom == list_ && nm->code == LVN_GETINFOTIPW) {
             auto* tip = int_to_ptr<NMLVGETINFOTIPW*>(lp);
-            const auto v = static_cast<std::size_t>(tip->iItem);
+            LVITEMW item{};
+            item.mask = LVIF_PARAM;
+            item.iItem = tip->iItem;
+            const auto v = ListView_GetItem(list_, &item) != FALSE ? static_cast<std::size_t>(item.lParam)
+                                                                    : versions_.size();
             if (v < versions_.size() && tip->pszText != nullptr && tip->cchTextMax > 0) {
                 std::wstring text;
                 for (const std::size_t f : versions_[v].files) {
