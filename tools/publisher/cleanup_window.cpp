@@ -87,11 +87,16 @@ std::wstring size_text(std::uint64_t bytes) {
 }
 
 std::wstring files_text(std::size_t n) { return std::to_wstring(n) + (n == 1 ? L" file" : L" files"); }
+std::wstring versions_text(std::size_t n) { return std::to_wstring(n) + (n == 1 ? L" version" : L" versions"); }
+
+// "php-8.5.12-2-linux-x64.tar.gz" of "php/8.5.12/php-8.5.12-2-linux-x64.tar.gz".
+std::wstring file_name(const std::string& path) { return widen(path.substr(path.rfind('/') + 1)); }
 
 // What a check (or the check before deleting) found.
 struct Plan {
     std::string error;  // nothing may be deleted
     std::vector<mt::CleanupRow> rows;
+    std::vector<mt::CleanupVersion> versions;  // D37.8: rows by version
     std::size_t objects = 0;
     std::uint64_t bytes = 0;
     std::size_t saved = 0;
@@ -158,6 +163,7 @@ Plan make_plan(core::HttpTransport& http, const mt::R2Key& key, const std::vecto
     out.saved = in.saved.size();
     in.objects = std::move(*objects);
     out.rows = mt::plan_cleanup(in);
+    out.versions = mt::group_versions(in, out.rows);
     return out;
 }
 
@@ -296,8 +302,9 @@ void CleanupWindow::create_controls() {
     };
     heading_ = make(L"STATIC", L"Clean up", SS_LEFT | SS_NOPREFIX, -1, heading_font_);
     hint_ = make(L"STATIC",
-                 L"Files on R2 that neither the live list nor the next list uses. Ticked: they left the list more "
-                 L"than 7 days ago. Files a list still needs are never shown.",
+                 L"Versions on R2 that neither the live list nor the next list uses, one row per version with all "
+                 L"its platforms. Ticked: every file left the list more than 7 days ago. Files a list still needs "
+                 L"are never shown.",
                  SS_LEFT | SS_NOPREFIX, -1, font_);
     check_again_ = make(L"BUTTON", L"Check again", WS_TABSTOP | BS_PUSHBUTTON, IdCheckAgain, font_);
     check_all_ = make(L"BUTTON", L"Check all", WS_TABSTOP | BS_PUSHBUTTON | WS_DISABLED, IdCheckAll, font_);
@@ -306,9 +313,9 @@ void CleanupWindow::create_controls() {
     list_ = make(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
                  IdList, font_, WS_EX_CLIENTEDGE);
     ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP |
-                                                 LVS_EX_CHECKBOXES);
+                                                 LVS_EX_CHECKBOXES | LVS_EX_INFOTIP);
     const std::array<std::pair<const wchar_t*, int>, 5> columns = {
-        {{L"File", 210}, {L"Path", 300}, {L"Size", 70}, {L"Left the list", 100}, {L"", 200}}};
+        {{L"Version", 236}, {L"Files", 190}, {L"Size", 76}, {L"Left the list", 104}, {L"", 200}}};
     for (int i = 0; i < 5; ++i) {
         LVCOLUMNW c{};
         c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
@@ -400,7 +407,8 @@ void CleanupWindow::check() {
     ran_ = false;
     ++generation_;
     rows_.clear();
-    plan_notes_.clear();
+    versions_.clear();
+    version_of_.clear();
     outcome_.clear();
     outcome_text_.clear();
     ListView_DeleteAllItems(list_);
@@ -430,20 +438,39 @@ void CleanupWindow::checked(CleanupCheck& found) {
         set_buttons();
         return;
     }
+    // Every file in exactly one version, or nothing is offered.
+    std::vector<int> seen(found.plan.rows.size(), 0);
+    bool sound = true;
+    for (const mt::CleanupVersion& ver : found.plan.versions) {
+        sound = sound && !ver.files.empty();
+        for (const std::size_t f : ver.files) {
+            sound = sound && f < seen.size() && ++seen[f] == 1;
+        }
+    }
+    sound = sound && std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; });
+    if (!sound) {
+        set_text(status_, L"Nothing is offered: the plan's versions don't match its files (a bug; please report it).");
+        set_buttons();
+        return;
+    }
     rows_ = std::move(found.plan.rows);
-    plan_notes_.clear();
-    plan_notes_.reserve(rows_.size());
-    for (const mt::CleanupRow& r : rows_) {
-        plan_notes_.push_back(r.note);
+    versions_ = std::move(found.plan.versions);
+    version_of_.assign(rows_.size(), 0);
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        for (const std::size_t f : versions_[v].files) {
+            version_of_[f] = v;
+            rows_[f].ticked = versions_[v].ticked;
+        }
     }
     outcome_.assign(rows_.size(), Outcome::None);
     outcome_text_.assign(rows_.size(), std::wstring());
+    deleted_now_.assign(rows_.size(), false);
     fill();
     std::wstring status = L"Read R2 (" + files_text(found.plan.objects) + L", " + size_text(found.plan.bytes) +
                           L") and " + std::to_wstring(found.plan.saved) +
                           (found.plan.saved == 1 ? L" saved list. " : L" saved lists. ");
-    status += rows_.empty() ? L"Nothing to clean up: every file there is in a list, or isn't one Clean up deletes."
-                            : L"Tick what you want gone, then Delete selected.";
+    status += versions_.empty() ? L"Nothing to clean up: every file there is in a list, or isn't one Clean up deletes."
+                                : L"Tick what you want gone, then Delete selected.";
     set_text(status_, status.c_str());
     set_buttons();
 }
@@ -451,124 +478,183 @@ void CleanupWindow::checked(CleanupCheck& found) {
 void CleanupWindow::fill() {
     filling_ = true;
     ListView_DeleteAllItems(list_);
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        const mt::CleanupRow& r = rows_[i];
-        const std::wstring title = widen(r.title);
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        const std::wstring title = widen(versions_[v].title);
         LVITEMW item{};
         // Inserted with its tick already set, so no notification changes the row meanwhile.
         item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_STATE;
-        item.state = INDEXTOSTATEIMAGEMASK(r.ticked ? 2U : 1U);
+        item.state = INDEXTOSTATEIMAGEMASK(versions_[v].ticked ? 2U : 1U);
         item.stateMask = LVIS_STATEIMAGEMASK;
-        item.iItem = static_cast<int>(i);
+        item.iItem = static_cast<int>(v);
         item.pszText = const_cast<wchar_t*>(title.c_str());
-        item.lParam = static_cast<LPARAM>(i);
+        item.lParam = static_cast<LPARAM>(v);
         const int at = ListView_InsertItem(list_, &item);
         // And set again: a list with check boxes may give a new row its own (unticked) state.
-        ListView_SetCheckState(list_, at, r.ticked ? TRUE : FALSE);
-        refresh_row(i);
+        ListView_SetCheckState(list_, at, versions_[v].ticked ? TRUE : FALSE);
+        refresh_row(v);
     }
     filling_ = false;
     update_summary();
 }
 
-// The row's texts and tick from rows_ and its outcome.
-void CleanupWindow::refresh_row(std::size_t row) {
-    const auto at = static_cast<int>(row);
-    const mt::CleanupRow& r = rows_[row];
-    const std::wstring path = widen(r.path);
-    const std::wstring size = size_text(r.size);
-    const std::wstring left = widen(mt::left_text(r, now_utc()));
-    std::wstring note = widen(r.note);
-    if (row < outcome_.size() && outcome_[row] != Outcome::None) {
-        note = outcome_text_[row];
+// What a version's files came to in this window's run, or its note; and its colour.
+std::wstring CleanupWindow::version_text(std::size_t v, COLORREF* color) const {
+    const mt::CleanupVersion& ver = versions_[v];
+    std::size_t deleted = 0;
+    std::size_t failed = 0;
+    std::size_t skipped = 0;
+    bool working = false;
+    std::wstring problem;
+    for (const std::size_t f : ver.files) {
+        switch (f < outcome_.size() ? outcome_[f] : Outcome::None) {
+        case Outcome::Deleted:
+            ++deleted;
+            break;
+        case Outcome::Failed:
+            ++failed;
+            if (problem.empty()) {
+                problem = L"Failed " + file_name(rows_[f].path) + L": " + outcome_text_[f];
+            }
+            break;
+        case Outcome::Skipped:
+            ++skipped;
+            if (problem.empty()) {
+                problem = L"Not deleted: " + outcome_text_[f];
+            }
+            break;
+        case Outcome::Queued:
+        case Outcome::Working:
+            working = true;  // still to come in this run (sources go last)
+            break;
+        case Outcome::None:
+            break;
+        }
     }
-    ListView_SetItemText(list_, at, 1, const_cast<wchar_t*>(path.c_str()));
+    const std::size_t n = ver.files.size();
+    const std::size_t finished = deleted + failed + skipped;
+    if (working) {
+        *color = kText;
+        return L"Deleting " + std::to_wstring(finished + 1) + L" of " + std::to_wstring(n) + L"…";
+    }
+    if (finished == 0) {
+        // Kept: grey; an orphan or a reason to wait: amber; else a quiet note.
+        *color = ver.kind == mt::CleanupKind::Kept                                         ? kMuted
+                 : ver.orphan || ver.kind != mt::CleanupKind::Ready                        ? kAmber
+                                                                                            : kMuted;
+        return widen(ver.note);
+    }
+    std::wstring text = L"Deleted " + std::to_wstring(deleted) + L" of " + std::to_wstring(n);
+    if (!problem.empty()) {
+        text += L" · " + problem;
+    }
+    *color = deleted == n ? kGreen : failed > 0 ? kRed : kAmber;
+    return text;
+}
+
+// The row's texts and tick from versions_ and its files' outcomes.
+void CleanupWindow::refresh_row(std::size_t v) {
+    const auto at = static_cast<int>(v);
+    const mt::CleanupVersion& ver = versions_[v];
+    const std::wstring files = files_text(ver.files.size()) + L" in " + widen(ver.folder) + L"/";
+    const std::wstring size = size_text(ver.size);
+    const std::wstring left = widen(mt::left_text(ver, now_utc()));
+    COLORREF color = kText;
+    const std::wstring note = version_text(v, &color);
+    ListView_SetItemText(list_, at, 1, const_cast<wchar_t*>(files.c_str()));
     ListView_SetItemText(list_, at, 2, const_cast<wchar_t*>(size.c_str()));
     ListView_SetItemText(list_, at, 3, const_cast<wchar_t*>(left.c_str()));
     ListView_SetItemText(list_, at, kNoteColumn, const_cast<wchar_t*>(note.c_str()));
     const bool was = filling_;
     filling_ = true;
-    if ((ListView_GetCheckState(list_, at) != FALSE) != r.ticked) {
-        ListView_SetCheckState(list_, at, r.ticked ? TRUE : FALSE);
+    if ((ListView_GetCheckState(list_, at) != FALSE) != ver.ticked) {
+        ListView_SetCheckState(list_, at, ver.ticked ? TRUE : FALSE);
     }
     filling_ = was;
 }
 
-// Kept sources and files already deleted can't be ticked.
-bool CleanupWindow::tickable(std::size_t row) const {
-    return row < rows_.size() && rows_[row].kind != mt::CleanupKind::Kept &&
-           (row >= outcome_.size() || outcome_[row] != Outcome::Deleted);
+// Kept sources and versions already deleted whole can't be ticked.
+bool CleanupWindow::tickable(std::size_t v) const {
+    if (v >= versions_.size() || versions_[v].kind == mt::CleanupKind::Kept) {
+        return false;
+    }
+    return std::any_of(versions_[v].files.begin(), versions_[v].files.end(),
+                       [this](std::size_t f) { return f >= outcome_.size() || outcome_[f] != Outcome::Deleted; });
 }
 
-// After the user's ticks: a source goes only with all its binaries.
+// A version's tick goes to its files (not those already deleted).
+void CleanupWindow::set_tick(std::size_t v, bool ticked) {
+    versions_[v].ticked = ticked;
+    for (const std::size_t f : versions_[v].files) {
+        rows_[f].ticked = ticked && (f >= outcome_.size() || outcome_[f] != Outcome::Deleted);
+    }
+}
+
 void CleanupWindow::ticks_changed() {
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        if (rows_[i].source && i < plan_notes_.size()) {
-            rows_[i].note = plan_notes_[i];
-        }
-    }
-    // Rows deleted in a run are gone: they don't hold a source back.
-    std::vector<mt::CleanupRow> present;
-    std::vector<std::size_t> where;
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        if (i >= outcome_.size() || outcome_[i] != Outcome::Deleted) {
-            present.push_back(rows_[i]);
-            where.push_back(i);
-        }
-    }
-    mt::tie_sources(present);
-    for (std::size_t k = 0; k < present.size(); ++k) {
-        rows_[where[k]] = std::move(present[k]);
-    }
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        refresh_row(i);
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        refresh_row(v);
     }
     update_summary();
     set_buttons();
 }
 
 void CleanupWindow::tick_all(bool ticked) {
-    if (checking_ || deleting_) {
+    if (checking_ || deleting_ || prompting_) {
         return;
     }
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        rows_[i].ticked = ticked && tickable(i);
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        set_tick(v, ticked && tickable(v));
     }
     ticks_changed();
 }
 
 void CleanupWindow::update_summary() {
-    std::size_t ticked = 0;
+    std::size_t ticked_versions = 0;
+    std::size_t ticked_files = 0;
     std::uint64_t bytes = 0;
     std::size_t waiting = 0;
     std::size_t kept = 0;
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        const mt::CleanupRow& r = rows_[i];
-        if (i < outcome_.size() && outcome_[i] == Outcome::Deleted) {
+    std::size_t whole = 0;  // versions this run deleted every file of
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        const mt::CleanupVersion& ver = versions_[v];
+        const bool gone = !tickable(v) && ver.kind != mt::CleanupKind::Kept;
+        // Whole: every file is gone, and this run took the last of them.
+        whole += gone && std::any_of(ver.files.begin(), ver.files.end(),
+                                     [this](std::size_t f) { return f < deleted_now_.size() && deleted_now_[f]; })
+                     ? 1U
+                     : 0U;
+        if (gone) {
             continue;
         }
-        if (r.kind == mt::CleanupKind::Kept) {
+        if (ver.kind == mt::CleanupKind::Kept) {
             ++kept;
-        } else if (r.kind == mt::CleanupKind::Wait || r.kind == mt::CleanupKind::Unknown) {
-            waiting += r.ticked ? 0U : 1U;
+        } else if (!ver.ticked && (ver.kind == mt::CleanupKind::Wait || ver.kind == mt::CleanupKind::Unknown)) {
+            ++waiting;
         }
-        if (r.ticked) {
-            ++ticked;
-            bytes += r.size;
+        if (ver.ticked) {
+            ++ticked_versions;
+            for (const std::size_t f : ver.files) {
+                if (rows_[f].ticked) {
+                    ++ticked_files;
+                    bytes += rows_[f].size;
+                }
+            }
         }
     }
-    std::wstring text = ran_ ? std::to_wstring(deleted_) + L" deleted · " + size_text(freed_) + L" freed · "
-                             : std::to_wstring(ticked) + L" ticked · " + size_text(bytes) + L" · ";
+    std::wstring text = ran_ ? files_text(deleted_) + L" deleted (" + versions_text(whole) + L" whole) · " +
+                                   size_text(freed_) + L" freed · "
+                             : versions_text(ticked_versions) + L" (" + files_text(ticked_files) + L") ticked · " +
+                                   size_text(bytes) + L" · ";
     text += std::to_wstring(waiting) + L" waiting · " + std::to_wstring(kept) + L" kept";
-    set_text(summary_, rows_.empty() ? L"" : text.c_str());
+    set_text(summary_, versions_.empty() ? L"" : text.c_str());
 }
 
 void CleanupWindow::set_buttons() {
     const bool idle = !checking_ && !deleting_;
-    const bool any = std::any_of(rows_.begin(), rows_.end(), [](const mt::CleanupRow& r) { return r.ticked; });
+    bool any = false;
     bool can_tick = false;
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        can_tick = can_tick || (tickable(i) && !rows_[i].ticked);
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        any = any || (versions_[v].ticked && tickable(v));
+        can_tick = can_tick || (tickable(v) && !versions_[v].ticked);
     }
     EnableWindow(check_again_, idle ? TRUE : FALSE);
     EnableWindow(check_all_, idle && can_tick ? TRUE : FALSE);
@@ -589,14 +675,21 @@ void CleanupWindow::delete_selected() {
             return;
         }
     }
-    std::vector<std::size_t> picked;
+    std::vector<std::size_t> picked;  // files
     std::uint64_t bytes = 0;
-    std::size_t early = 0;  // left less than 7 days ago, or when isn't known
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        if (rows_[i].ticked && tickable(i)) {
-            picked.push_back(i);
-            bytes += rows_[i].size;
-            early += rows_[i].kind == mt::CleanupKind::Ready ? 0U : 1U;
+    std::size_t versions = 0;
+    std::size_t early = 0;  // versions that left less than 7 days ago, or when isn't known
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        if (!versions_[v].ticked || !tickable(v)) {
+            continue;
+        }
+        ++versions;
+        early += versions_[v].kind == mt::CleanupKind::Ready ? 0U : 1U;
+        for (const std::size_t f : versions_[v].files) {
+            if (rows_[f].ticked && outcome_[f] != Outcome::Deleted) {
+                picked.push_back(f);
+                bytes += rows_[f].size;
+            }
         }
     }
     if (picked.empty()) {
@@ -609,8 +702,9 @@ void CleanupWindow::delete_selected() {
     }
     const std::optional<mt::PurgeToken> purge = load_purge_token();
 
-    const bool one = picked.size() == 1;
-    const std::wstring title = L"Delete " + files_text(picked.size()) + L" (" + size_text(bytes) + L") from floserver-cdn?";
+    const bool one = versions == 1;
+    const std::wstring title = L"Delete " + versions_text(versions) + L" (" + files_text(picked.size()) + L", " +
+                               size_text(bytes) + L") from floserver-cdn?";
     std::wstring body = one ? L"This can't be undone. It's in no list now" : L"This can't be undone. They're in no list now";
     if (early == 0) {
         body += one ? L", and it left the list more than 7 days ago." : L", and they left the list more than 7 days ago.";
@@ -656,7 +750,7 @@ void CleanupWindow::delete_selected() {
         }
     }
     for (const std::size_t i : picked) {
-        if (i >= rows_.size()) {
+        if (i >= rows_.size() || i >= version_of_.size()) {
             return;
         }
     }
@@ -666,14 +760,18 @@ void CleanupWindow::delete_selected() {
     ran_ = false;
     run_total_ = picked.size();
     run_done_ = 0;
+    deleted_now_.assign(rows_.size(), false);
     for (std::size_t i = 0; i < outcome_.size(); ++i) {
         if (outcome_[i] != Outcome::Deleted) {
             outcome_[i] = Outcome::None;
             outcome_text_[i].clear();
         }
     }
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-        refresh_row(i);
+    for (const std::size_t f : picked) {
+        outcome_[f] = Outcome::Queued;
+    }
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        refresh_row(v);
     }
     set_text(status_, L"Checking again before deleting…");
     set_buttons();
@@ -814,17 +912,31 @@ void CleanupWindow::step(const CleanupStep& s) {
     ++run_done_;
     if (s.problem.empty()) {
         outcome_[s.row] = Outcome::Deleted;
-        outcome_text_[s.row] = L"Deleted";
+        outcome_text_[s.row].clear();
         rows_[s.row].ticked = false;
+        deleted_now_[s.row] = true;
     } else {
         outcome_[s.row] = s.skipped ? Outcome::Skipped : Outcome::Failed;
-        outcome_text_[s.row] = (s.skipped ? L"Not deleted: " : L"Failed: ") + widen(s.problem);
+        outcome_text_[s.row] = widen(s.problem);
     }
-    refresh_row(s.row);
+    const std::size_t v = version_of_[s.row];
+    if (!tickable(v)) {
+        versions_[v].ticked = false;  // every file of it is gone
+    }
+    refresh_row(v);
 }
 
 void CleanupWindow::ran(const CleanupRun& run) {
     deleting_ = false;
+    // Files the run never reached (it stopped before them, or never began).
+    for (Outcome& o : outcome_) {
+        if (o == Outcome::Queued || o == Outcome::Working) {
+            o = Outcome::None;
+        }
+    }
+    for (std::size_t v = 0; v < versions_.size(); ++v) {
+        refresh_row(v);
+    }
     if (!run.error.empty()) {
         set_text(status_, (L"Nothing deleted: " + widen(run.error) + L".").c_str());
         set_buttons();
@@ -862,31 +974,15 @@ LRESULT CleanupWindow::custom_draw(NMLVCUSTOMDRAW* cd) const {
     case CDDS_ITEMPREPAINT:
         return CDRF_NOTIFYSUBITEMDRAW;
     case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
-        const auto row = static_cast<std::size_t>(cd->nmcd.lItemlParam);
+        const auto v = static_cast<std::size_t>(cd->nmcd.lItemlParam);
         COLORREF color = kText;
-        if (row < rows_.size()) {
-            const mt::CleanupRow& r = rows_[row];
-            const Outcome o = row < outcome_.size() ? outcome_[row] : Outcome::None;
-            if (r.kind == mt::CleanupKind::Kept) {
-                color = cd->iSubItem == kNoteColumn ? kMuted : kGrey;
-            } else if (cd->iSubItem == kNoteColumn) {
-                switch (o) {
-                case Outcome::Deleted:
-                    color = kGreen;
-                    break;
-                case Outcome::Failed:
-                    color = kRed;
-                    break;
-                case Outcome::Skipped:
-                    color = kAmber;
-                    break;
-                case Outcome::Working:
-                    color = kText;
-                    break;
-                case Outcome::None:
-                    color = kAmber;  // why it waits
-                    break;
-                }
+        if (v < versions_.size()) {
+            if (cd->iSubItem == kNoteColumn) {
+                (void)version_text(v, &color);
+            } else if (versions_[v].kind == mt::CleanupKind::Kept) {
+                color = kGrey;
+            } else if (cd->iSubItem == 1) {
+                color = kMuted;
             }
         }
         cd->clrText = color;
@@ -958,17 +1054,34 @@ LRESULT CleanupWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (nm->hwndFrom == list_ && nm->code == LVN_ITEMCHANGED) {
             const auto* lv = int_to_ptr<const NMLISTVIEW*>(lp);
-            const auto row = static_cast<std::size_t>(lv->lParam);
+            const auto v = static_cast<std::size_t>(lv->lParam);
             if (!filling_ && (lv->uChanged & LVIF_STATE) != 0 &&
-                ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK) != 0 && row < rows_.size()) {
+                ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK) != 0 && v < versions_.size()) {
                 const bool ticked = ListView_GetCheckState(list_, lv->iItem) != FALSE;
-                if (checking_ || deleting_ || (ticked && !tickable(row))) {
-                    refresh_row(row);  // the run has its rows; kept and deleted ones stay unticked
+                if (checking_ || deleting_ || prompting_ || (ticked && !tickable(v))) {
+                    refresh_row(v);  // the run has its rows; kept and deleted ones stay unticked
                 } else {
-                    rows_[row].ticked = ticked;
+                    set_tick(v, ticked);
                     ticks_changed();
                 }
             }
+        }
+        // D37.8: hovering a version lists its files.
+        if (nm->hwndFrom == list_ && nm->code == LVN_GETINFOTIPW) {
+            auto* tip = int_to_ptr<NMLVGETINFOTIPW*>(lp);
+            LVITEMW item{};
+            item.mask = LVIF_PARAM;
+            item.iItem = tip->iItem;
+            const auto v = ListView_GetItem(list_, &item) != FALSE ? static_cast<std::size_t>(item.lParam)
+                                                                    : versions_.size();
+            if (v < versions_.size() && tip->pszText != nullptr && tip->cchTextMax > 0) {
+                std::wstring text;
+                for (const std::size_t f : versions_[v].files) {
+                    text += (text.empty() ? L"" : L"\r\n") + widen(rows_[f].path) + L" · " + size_text(rows_[f].size);
+                }
+                wcsncpy_s(tip->pszText, static_cast<std::size_t>(tip->cchTextMax), text.c_str(), _TRUNCATE);
+            }
+            return 0;
         }
         break;
     }
@@ -1043,8 +1156,8 @@ LRESULT CleanupWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
         const auto row = static_cast<std::size_t>(wp);
         if (row < rows_.size()) {
             outcome_[row] = Outcome::Working;
-            outcome_text_[row] = L"Deleting…";
-            refresh_row(row);
+            outcome_text_[row].clear();
+            refresh_row(version_of_[row]);
             set_text(status_, (L"Deleting " + std::to_wstring(run_done_ + 1) + L" of " + std::to_wstring(run_total_) +
                                L": " + widen(rows_[row].path) + L"…")
                                   .c_str());

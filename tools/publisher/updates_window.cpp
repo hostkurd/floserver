@@ -76,7 +76,7 @@ std::wstring megabytes(std::uint64_t bytes) {
     return text.data();
 }
 
-std::wstring kind_text(const mt::UpdateRow& r) {
+std::wstring kind_text_alone(const mt::UpdateRow& r) {
     switch (r.kind) {
     case mt::UpdateKind::Update:
         return r.detail.empty() ? L"Update" : L"Update (" + widen(r.detail) + L")";
@@ -88,6 +88,15 @@ std::wstring kind_text(const mt::UpdateRow& r) {
         break;
     }
     return r.detail.empty() ? L"Up to date" : L"Up to date (" + widen(r.detail) + L")";
+}
+
+// D37.9: and what another platform doesn't have yet.
+std::wstring kind_text(const mt::UpdateRow& r) {
+    std::wstring t = kind_text_alone(r);
+    if (!r.note.empty()) {
+        t += L" · " + widen(r.note);
+    }
+    return t;
 }
 
 // Deletes a file written for this run, and its folders while empty, up to `top`.
@@ -653,6 +662,7 @@ LRESULT UpdatesWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
         busy_ = false;
         asked_ = to_ask_;
         rows_ = mt::compare_updates(listed_, *found, builds_);
+        mt::add_platform_notes(rows_);
         outcome_.assign(rows_.size(), std::wstring());
         outcome_ok_.assign(rows_.size(), false);
         fill();

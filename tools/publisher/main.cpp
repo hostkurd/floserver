@@ -103,6 +103,8 @@ constexpr COLORREF kBlueBg = RGB(0xE8, 0xF1, 0xFB);
 constexpr COLORREF kRed = RGB(0xB3, 0x26, 0x1E);
 constexpr COLORREF kRedBg = RGB(0xFD, 0xEC, 0xEA);
 constexpr COLORREF kAmber = RGB(0x7A, 0x4A, 0x00);
+constexpr COLORREF kWarningBg = RGB(0xFF, 0xF8, 0xEB);
+constexpr COLORREF kWarningText = RGB(0x5C, 0x37, 0x00);
 constexpr COLORREF kGrayBg = RGB(0xF0, 0xF0, 0xF0);
 
 enum class StepState : std::uint8_t { Waiting, Working, Done, Failed };
@@ -249,6 +251,9 @@ private:
     HWND check_live_ = nullptr, updates_button_ = nullptr, cleanup_button_ = nullptr;
     HWND files_heading_ = nullptr, files_hint_ = nullptr, path_ = nullptr, add_ = nullptr, list_ = nullptr;
     HWND remove_ = nullptr, accept_ = nullptr, detail_ = nullptr;
+    HWND platform_warning_ = nullptr;  // D37.9: platforms that differ in the next list
+    std::wstring platform_text_;  // empty: no warning
+    void update_platform_warning();
     HWND steps_heading_ = nullptr;
     std::array<HWND, kSteps> dots_{}, step_titles_{}, step_details_{};
     HWND choose_key_ = nullptr, key_name_ = nullptr, publish_ = nullptr;
@@ -257,7 +262,7 @@ private:
 
     UINT dpi_ = 96;
     std::unique_ptr<std::remove_pointer_t<HFONT>, floserver::ui::win::GdiDeleter> font_, bold_, heading_, mono_;
-    std::unique_ptr<std::remove_pointer_t<HBRUSH>, floserver::ui::win::GdiDeleter> bg_brush_, card_brush_;
+    std::unique_ptr<std::remove_pointer_t<HBRUSH>, floserver::ui::win::GdiDeleter> bg_brush_, card_brush_, warning_brush_;
     RECT top_card_{}, files_card_{}, steps_card_{};
 
     std::optional<mt::LiveList> live_;
@@ -343,6 +348,7 @@ void Publisher::make_fonts() {
     mono_.reset(font(9, FW_NORMAL, L"Consolas"));
     bg_brush_.reset(CreateSolidBrush(kWindowBg));
     card_brush_.reset(CreateSolidBrush(kCard));
+    warning_brush_.reset(CreateSolidBrush(kWarningBg));
 }
 
 void Publisher::create_controls() {
@@ -389,6 +395,9 @@ void Publisher::create_controls() {
     accept_ = make(L"BUTTON", L"I compared its SHA-256 by hand and it matches", WS_TABSTOP | BS_AUTOCHECKBOX | WS_DISABLED,
                    IdAccept, font_.get());
     detail_ = make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, IdDetail, font_.get());
+    platform_warning_ = make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, -1, font_.get());
+    SendMessageW(platform_warning_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(8), px(8)));
+    ShowWindow(platform_warning_, SW_HIDE);
 
     steps_heading_ = label(L"Publish", heading_.get());
     const std::array<const wchar_t*, kSteps> titles = {L"Check files", L"Build the list", L"Sign", L"Save",
@@ -460,13 +469,35 @@ void Publisher::layout() {
     const int detail_h = px(54);
     const int bottom_row = body_bottom - px(12) - px(30);
     const int list_top = body_top + px(84);
-    const int list_bottom = bottom_row - detail_h - px(8);
+    // D37.9: the warning, when platforms differ, between the list and the
+    // detail: as tall as its text at this width, at most 7 lines (it
+    // scrolls), and never squeezing the list below 80 px.
+    int warning_h = 0;
+    if (!platform_text_.empty()) {
+        HDC dc = GetDC(hwnd_);
+        HGDIOBJ old = SelectObject(dc, font_.get());
+        RECT tr{0, 0, std::max(fw - px(16) - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_), px(100)), 0};
+        DrawTextW(dc, platform_text_.c_str(), -1, &tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        TEXTMETRICW tm{};
+        GetTextMetricsW(dc, &tm);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd_, dc);
+        const int line = tm.tmHeight + tm.tmExternalLeading;
+        const int room = std::max(0, bottom_row - detail_h - px(16) - list_top - px(80));
+        warning_h = std::min({static_cast<int>(tr.bottom) + px(10), 7 * line + px(10), room});
+    }
+    const int list_bottom = bottom_row - detail_h - px(8) - (warning_h > 0 ? warning_h + px(8) : 0);
     put(list_, fx, list_top, fw, list_bottom - list_top);
+    if (warning_h > 0) {
+        put(platform_warning_, fx, list_bottom + px(8), fw, warning_h);
+    }
+    // No room at all (a window below its minimum size): out of the way.
+    ShowWindow(platform_warning_, warning_h > 0 ? SW_SHOW : SW_HIDE);
     // The file column takes what the others leave.
     const int fixed = ListView_GetColumnWidth(list_, 0) + ListView_GetColumnWidth(list_, 2) +
                       ListView_GetColumnWidth(list_, 3) + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_) + px(4);
     ListView_SetColumnWidth(list_, 1, std::max(px(120), fw - fixed));
-    put(detail_, fx, list_bottom + px(8), fw, detail_h);
+    put(detail_, fx, list_bottom + px(8) + (warning_h > 0 ? warning_h + px(8) : 0), fw, detail_h);
     put(remove_, fx, bottom_row, px(90), px(30));
     put(accept_, fx + px(104), bottom_row, fw - px(104), px(30));
 
@@ -618,6 +649,11 @@ LRESULT Publisher::handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (ctl == live_value_ && !live_error_.empty()) {
             color = kRed;
+        }
+        if (ctl == platform_warning_) {
+            SetBkColor(dc, kWarningBg);
+            SetTextColor(dc, kWarningText);
+            return reinterpret_cast<LRESULT>(warning_brush_.get());
         }
         for (std::size_t i = 0; i < kSteps; ++i) {
             if (ctl == step_details_.at(i) && steps_.at(i) == StepState::Failed) {
@@ -883,6 +919,34 @@ void Publisher::fill_list() {
         ListView_SetItemState(list_, keep, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
     update_selection();
+    update_platform_warning();
+}
+
+// D37.9: a series of the next list whose platforms don't hold the same
+// version gets a line (the fix: add the missing build).
+void Publisher::update_platform_warning() {
+    std::vector<std::string> paths;
+    paths.reserve(files_.size());
+    for (const mt::PublishFile& f : files_) {
+        paths.push_back(f.path);
+    }
+    const auto gaps = mt::platform_gaps(paths);
+    std::wstring text;
+    if (!gaps.empty()) {
+        text = L"Platforms differ in " + std::to_wstring(gaps.size()) +
+               L" series: FloServer on one platform would get another version.";
+        for (const mt::PlatformGap& g : gaps) {
+            text += L"\r\n    " + widen(g.text) + L" (" + widen(g.fix) + L")";
+        }
+        text += L"\r\nCheck for updates… adds Windows files and our released Linux builds; a Linux build not "
+                L"released yet needs the floserver-runtimes workflow first.";
+    }
+    if (text != platform_text_) {
+        platform_text_ = text;
+        SetWindowTextW(platform_warning_, text.c_str());
+        ShowWindow(platform_warning_, text.empty() ? SW_HIDE : SW_SHOW);
+        layout();
+    }
 }
 
 void Publisher::update_row(int row) {
@@ -1559,6 +1623,56 @@ void Publisher::publish() {
         choose_key();
         if (key_file_.empty()) {
             return;
+        }
+    }
+    // D37.9 (Q6): platforms that differ are asked about, not refused (a
+    // Windows security fix may go out before the Linux build is ready).
+    // Asked last, after the refusals and the other questions, so the list
+    // it shows is the one that gets signed.
+    {
+        std::vector<std::string> paths;
+        paths.reserve(files_.size());
+        for (const mt::PublishFile& f : files_) {
+            paths.push_back(f.path);
+        }
+        if (const auto gaps = mt::platform_gaps(paths); !gaps.empty()) {
+            std::wstring lines;
+            for (const mt::PlatformGap& g : gaps) {
+                lines += (lines.empty() ? L"" : L"\n") + widen(g.text);
+            }
+            const std::wstring body = lines + L"\n\nEach platform gets the version listed for it. Publish anyway, for "
+                                              L"example to get a security fix out before the other build is ready?";
+            const std::array<TASKDIALOG_BUTTON, 2> buttons = {{{IDOK, L"Publish anyway"}, {IDCANCEL, L"Cancel"}}};
+            TASKDIALOGCONFIG tdc{};
+            tdc.cbSize = sizeof(tdc);
+            tdc.hwndParent = hwnd_;
+            tdc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+            tdc.pszWindowTitle = L"FloServer Publisher";
+            tdc.pszMainIcon = TD_WARNING_ICON;
+            tdc.pszMainInstruction = L"Publish with platforms that differ?";
+            tdc.pszContent = body.c_str();
+            tdc.cButtons = static_cast<UINT>(buttons.size());
+            tdc.pButtons = buttons.data();
+            tdc.nDefaultButton = IDCANCEL;
+            int pressed = IDCANCEL;
+            if (FAILED(TaskDialogIndirect(&tdc, &pressed, nullptr, nullptr))) {
+                pressed = MessageBoxW(hwnd_, (L"Publish with platforms that differ?\n\n" + body).c_str(),
+                                      L"FloServer Publisher", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+            }
+            if (pressed != IDOK || busy_ || live_busy_) {
+                return;
+            }
+            // Updates may have added files while it asked: sign only what was shown.
+            std::vector<std::string> now;
+            now.reserve(files_.size());
+            for (const mt::PublishFile& f : files_) {
+                now.push_back(f.path);
+            }
+            if (now != paths) {
+                MessageBoxW(hwnd_, L"The next list changed while you were asked. Press Publish again.",
+                            L"FloServer Publisher", MB_OK | MB_ICONINFORMATION);
+                return;
+            }
         }
     }
     // Asked again: Clean up may have started while a prompt was open.
