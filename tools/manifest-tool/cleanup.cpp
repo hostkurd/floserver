@@ -594,7 +594,8 @@ void add_note(std::string& note, std::string_view part) {
 std::vector<CleanupVersion> group_versions(const CleanupInput& input, const std::vector<CleanupRow>& rows) {
     const std::set<std::string> in_use = paths_in_use(input);
 
-    // What the live and next lists offer, per runtime and series: the platforms.
+    // What the lists in use offer (live, next, signed but not live yet), per
+    // runtime and series: the platforms.
     std::map<std::pair<std::string, std::string>, PlatformSet> expected;
     for (const std::string& path : in_use) {
         const CdnPath p = describe_cdn_path(path);
@@ -686,14 +687,14 @@ std::vector<CleanupVersion> group_versions(const CleanupInput& input, const std:
             }
         }
         if (const auto listed = still_listed.find(folder); listed != still_listed.end()) {
-            // A platform this row has too: the row holds its older builds.
+            // A platform this row has too: the row holds its other builds.
             PlatformSet older;
             PlatformSet others;
             for (const std::string& pl : listed->second) {
                 (platforms.contains(pl) ? older : others).insert(pl);
             }
             if (!older.empty()) {
-                add_note(v.note, "older " + names_of(older, " and ") + " build (the listed one stays)");
+                add_note(v.note, "another " + names_of(older, " and ") + " build (the listed one stays)");
             }
             if (!others.empty()) {
                 add_note(v.note, names_of(others, " and ") + " " + p.version +

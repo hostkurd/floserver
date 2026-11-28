@@ -600,7 +600,7 @@ TEST_CASE("cleanup: versions from plan_cleanup itself; older builds; orphans onl
     CHECK(by.at("php/8.5.12").ticked);
     // An older build beside the listed one.
     CHECK(by.at("php/8.5.13").title == "PHP 8.5.13 (Linux)");
-    CHECK(by.at("php/8.5.13").note == "older Linux build (the listed one stays) · Windows 8.5.13 is still listed");
+    CHECK(by.at("php/8.5.13").note == "another Linux build (the listed one stays) · Windows 8.5.13 is still listed");
     CHECK_FALSE(by.at("php/8.5.13").orphan);
     // 8.3 is listed for Windows only: no orphan, though PHP has Linux in another series.
     CHECK_FALSE(by.at("php/8.3.30").orphan);
