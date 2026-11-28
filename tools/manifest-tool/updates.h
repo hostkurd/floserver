@@ -133,6 +133,7 @@ struct UpdateRow {
     std::string latest;   // the site's newest ("" when Failed)
     UpdateKind kind = UpdateKind::UpToDate;
     std::string detail;   // why it Failed
+    std::string note;     // D37.9: another platform doesn't have `latest` yet
     bool ticked = false;
 };
 
@@ -145,6 +146,15 @@ struct UpdateRow {
 [[nodiscard]] std::vector<UpdateRow> compare_updates(const std::map<std::string, std::vector<std::string>>& listed,
                                                      const std::map<std::string, FinderAnswer>& found,
                                                      const ListedBuilds& builds = {});
+
+// D37.9 (Q8): a row whose site has a version another platform's row
+// doesn't have yet (php.net has 8.5.14, our Linux 8.5.14 isn't released)
+// gets a note saying so ("Linux 8.5.14 not built yet: run the PHP workflow
+// in floserver-runtimes"). The update is still offered.
+void add_platform_notes(std::vector<UpdateRow>& rows);
+
+// Whether a is a newer version than b ("8.5.14" over "8.5.9").
+[[nodiscard]] bool version_newer(std::string_view a, std::string_view b);
 
 // Whether FloServer would offer `series` of `runtime` when the list doesn't
 // have it yet: PHP from 8.2, MariaDB's long-term series from 11.4, MySQL

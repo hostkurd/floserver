@@ -406,3 +406,145 @@ TEST_CASE("cleanup: read_saved_lists reads the Publisher's signed folders; mark_
     REQUIRE(twelve != lists.end());
     CHECK(*twelve->live_at == at("2026-11-26T09:00:00Z"));
 }
+
+namespace {
+
+CleanupRow file_row(const char* path, CleanupKind kind, const char* title, bool source = false,
+                    std::uint64_t size = 100, const char* note = "") {
+    CleanupRow r;
+    r.path = path;
+    r.title = title;
+    r.size = size;
+    r.kind = kind;
+    r.source = source;
+    r.note = note;
+    r.ticked = kind == CleanupKind::Ready;
+    if (kind != CleanupKind::Unknown && kind != CleanupKind::Kept) {
+        r.left = at("2026-11-10T00:00:00Z");
+    }
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("cleanup: one row per version, named by its platforms (D37.8)") {
+    constexpr const char* kLin8512b = "php/8.5.12/php-8.5.12-1-linux-x64.tar.gz";
+    constexpr const char* kNginx7 = "nginx/1.30.7/nginx-1.30.7.zip";
+    constexpr const char* kNginx8 = "nginx/1.30.8/nginx-1.30.8.zip";
+    constexpr const char* kNginx8Lin = "nginx/1.30.8/nginx-1.30.8-1-linux-x64.tar.gz";
+    CleanupInput in;
+    in.now = at("2026-11-28T12:00:00Z");
+    in.live_sequence = 12;
+    in.live_paths = {kLin8513, kMaria14, kNginx8, kNginx8Lin, "apache/2.4.70/httpd-2.4.70-260101-Win64-VS18.zip"};
+    in.next_paths = in.live_paths;
+    for (const char* k : {kWin8512, kLin8512, kLin8512b, kWin8513, kLin8513, kMaria13, kMaria13Src, kMaria14, kMaria14Src,
+                          kNginx7, kNginx8, kNginx8Lin, "apache/2.4.69/httpd-2.4.69-261002-Win64-VS18.zip",
+                          "apache/2.4.70/httpd-2.4.70-260101-Win64-VS18.zip", "composer/2.11.2/composer.phar",
+                          "app/0.9.0/FloServer-0.9.0-x64.msi", "manifest.json"}) {
+        in.objects.push_back(obj(k, 100));
+    }
+    std::vector<CleanupRow> rows = {
+        file_row(kWin8512, CleanupKind::Ready, "PHP 8.5.12"),
+        file_row(kLin8512, CleanupKind::Ready, "PHP 8.5.12 (Linux)"),
+        file_row(kLin8512b, CleanupKind::Ready, "PHP 8.5.12 (Linux)"),
+        file_row(kWin8513, CleanupKind::Wait, "PHP 8.5.13", false, 100, "wait: left less than 7 days ago"),
+        file_row(kMaria13Src, CleanupKind::Ready, "MariaDB 11.4.13 source", true, 300),
+        file_row(kMaria13, CleanupKind::Ready, "MariaDB 11.4.13"),
+        file_row(kMaria14Src, CleanupKind::Kept, "MariaDB 11.4.14 source", true, 100, "kept: a MariaDB 11.4.14 binary stays"),
+        file_row(kNginx7, CleanupKind::Wait, "nginx 1.30.7", false, 100, "wait: left less than 7 days ago"),
+        file_row("apache/2.4.69/httpd-2.4.69-261002-Win64-VS18.zip", CleanupKind::Ready, "Apache 2.4.69"),
+        file_row("composer/2.11.2/composer.phar", CleanupKind::Unknown, "Composer 2.11.2", false, 100,
+                 "in no list saved on this PC"),
+        file_row("app/0.9.0/FloServer-0.9.0-x64.msi", CleanupKind::Ready, "FloServer 0.9.0"),
+    };
+    const auto versions = group_versions(in, rows);
+    std::map<std::string, CleanupVersion> by;
+    for (const CleanupVersion& v : versions) {
+        by[v.title] = v;
+    }
+    REQUIRE(by.size() == versions.size());
+
+    const CleanupVersion& php = by.at("PHP 8.5.12 (Windows, Linux)");
+    CHECK(php.folder == "php/8.5.12");
+    CHECK(php.files.size() == 3);  // Windows and both Linux builds
+    CHECK(php.size == 300);
+    CHECK(php.kind == CleanupKind::Ready);
+    CHECK(php.ticked);
+    CHECK_FALSE(php.orphan);
+    CHECK(php.note.empty());
+    CHECK(left_text(php, in.now) == "18 days ago");
+
+    // Linux 8.5.13 is listed: only the Windows file is offered, and it says why.
+    const CleanupVersion& php13 = by.at("PHP 8.5.13 (Windows)");
+    CHECK(php13.files.size() == 1);
+    CHECK_FALSE(php13.orphan);  // its Linux file is on R2
+    CHECK(php13.note == "Linux 8.5.13 is still listed · wait: left less than 7 days ago");
+    CHECK_FALSE(php13.ticked);
+
+    // The source goes with its binary, after it.
+    const CleanupVersion& maria = by.at("MariaDB 11.4.13 (Windows)");
+    REQUIRE(maria.files.size() == 2);
+    CHECK(rows[maria.files[0]].path == kMaria13);
+    CHECK(rows[maria.files[1]].path == kMaria13Src);
+    CHECK(maria.size == 400);
+    CHECK(maria.note == "with its GPL source");
+    CHECK(maria.ticked);
+    const CleanupVersion& kept = by.at("MariaDB 11.4.14 source");
+    CHECK(kept.kind == CleanupKind::Kept);
+    CHECK_FALSE(kept.ticked);
+    CHECK(left_text(kept, in.now) == "—");
+
+    // D37.9: nginx 1.30 is listed for Windows and Linux; 1.30.7 has Windows only.
+    const CleanupVersion& nginx = by.at("nginx 1.30.7 (Windows)");
+    CHECK(nginx.orphan);
+    CHECK(nginx.note == "Orphan: Windows only · wait: left less than 7 days ago");
+    CHECK(nginx.kind == CleanupKind::Wait);  // the same 7-day rule (Q7)
+    // Apache is listed for Windows only: never an orphan.
+    CHECK_FALSE(by.at("Apache 2.4.69 (Windows)").orphan);
+    // One file for every platform, and the app: no platforms in the title.
+    CHECK(by.at("Composer 2.11.2").kind == CleanupKind::Unknown);
+    CHECK(left_text(by.at("Composer 2.11.2"), in.now) == "unknown");
+    CHECK(by.at("FloServer 0.9.0").ticked);
+
+    // Ready first (by folder), then Wait, Unknown, Kept.
+    CHECK(versions.front().folder == "apache/2.4.69");
+    CHECK(versions.back().title == "MariaDB 11.4.14 source");
+
+    // A version waits while any of its files does.
+    rows[2].kind = CleanupKind::Wait;
+    rows[2].note = "wait: in the newest list signed on this PC";
+    const auto again = group_versions(in, rows);
+    const auto it = std::find_if(again.begin(), again.end(), [](const CleanupVersion& v) { return v.folder == "php/8.5.12"; });
+    REQUIRE(it != again.end());
+    CHECK(it->kind == CleanupKind::Wait);
+    CHECK_FALSE(it->ticked);
+    CHECK(it->note == "wait: in the newest list signed on this PC");
+
+    CHECK(platform_name("windows-x64") == "Windows");
+    CHECK(platform_name("linux-arm64") == "Linux arm64");
+    CHECK(platform_name("macos-arm64") == "macOS");
+    CHECK(platform_name("any").empty());
+}
+
+TEST_CASE("cleanup: platforms that differ in a list's series (D37.9)") {
+    const std::vector<std::string> fine = {kWin8513, kLin8513, "php/8.4.28/php-8.4.28-1-nts-Win32-vs17-x64.zip",
+                                           "php/8.4.28/php-8.4.28-1-linux-x64.tar.gz",
+                                           "apache/2.4.70/httpd-2.4.70-260101-Win64-VS18.zip",
+                                           "composer/2.11.2/composer.phar", "app/0.9.1/FloServer-0.9.1-x64.msi"};
+    CHECK(platform_gaps(fine).empty());
+
+    std::vector<std::string> paths = fine;
+    paths.erase(paths.begin());  // Windows 8.5.13 out...
+    paths.emplace_back("php/8.5.14/php-8.5.14-nts-Win32-vs17-x64.zip");  // ...8.5.14 in
+    paths.emplace_back("nginx/1.30.7/nginx-1.30.7.zip");
+    paths.emplace_back("nginx/1.30.8/nginx-1.30.8-1-linux-x64.tar.gz");
+    paths.emplace_back("php/8.3.37/php-8.3.37-nts-Win32-vs16-x64.zip");  // no Linux 8.3 in this list
+    const auto gaps = platform_gaps(paths);
+    REQUIRE(gaps.size() == 3);
+    CHECK(gaps[0].text == "nginx 1.30: Windows 1.30.7 · Linux 1.30.8");
+    CHECK(gaps[0].add == "Windows 1.30.8");
+    CHECK(gaps[1].text == "PHP 8.3: Windows 8.3.37 · Linux none");
+    CHECK(gaps[1].add == "Linux 8.3.37");
+    CHECK(gaps[2].text == "PHP 8.5: Windows 8.5.14 · Linux 8.5.13");
+    CHECK(gaps[2].add == "Linux 8.5.14");
+}

@@ -106,6 +106,46 @@ struct CleanupInput {
 // sequence count as one.
 [[nodiscard]] std::vector<CleanupRow> plan_cleanup(const CleanupInput& input);
 
+// --- D37.8 / D37.9: one row per version, orphans ---------------------------
+
+// "Windows", "Linux", "Linux arm64", "macOS", "macOS Intel"; "" for "any".
+[[nodiscard]] std::string platform_name(std::string_view platform);
+
+// One version on R2: the files of one folder (<runtime>/<version>/) that
+// Clean up offers, every platform, older builds of ours and the GPL source
+// together. A source that must stay (Kept) is a row of its own.
+struct CleanupVersion {
+    std::string folder;              // "php/8.5.12"
+    std::string title;               // "PHP 8.5.12 (Windows, Linux)"
+    std::vector<std::size_t> files;  // indexes into plan_cleanup()'s rows
+    std::uint64_t size = 0;          // all of them
+    CleanupKind kind = CleanupKind::Unknown;  // the most careful of its files
+    std::optional<std::chrono::sys_seconds> left;  // the latest a file left
+    std::string note;                // orphan, still listed, with its source, why it waits
+    bool orphan = false;             // misses a platform its series has in the live or next list
+    bool ticked = false;             // Ready
+};
+
+// plan_cleanup()'s rows (from the same input) as versions: Ready ones
+// first, then Wait, Unknown, Kept, each by folder. A version is an orphan
+// when the live or next list offers its series on a platform the version
+// has no file for on R2 (counting the files still listed); runtimes listed
+// on one platform only, and one-file runtimes, never are.
+[[nodiscard]] std::vector<CleanupVersion> group_versions(const CleanupInput& input,
+                                                        const std::vector<CleanupRow>& rows);
+
+[[nodiscard]] std::string left_text(const CleanupVersion& version, std::chrono::sys_seconds now);
+
+// D37.9: a series whose platforms in a list don't have the same version,
+// or that misses a platform its runtime has in that list.
+struct PlatformGap {
+    std::string runtime;  // "nginx"
+    std::string series;   // "1.30"
+    std::string text;     // "nginx 1.30: Windows 1.30.7 · Linux 1.30.8"
+    std::string add;      // what would make it whole: "Windows 1.30.8"
+};
+[[nodiscard]] std::vector<PlatformGap> platform_gaps(const std::vector<std::string>& paths);
+
 // D37 (GPL): a source archive goes only with every binary in its folder.
 // Unticks a ticked source whose folder has a binary that isn't ticked.
 // plan_cleanup calls it; the window calls it again after each change.

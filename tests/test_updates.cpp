@@ -266,3 +266,48 @@ TEST_CASE("updates: GitHub's latest release comes with its series (Bun's minor)"
     CHECK(found.at("mailpit").versions == V{{"", "1.34.0"}});
     CHECK(found.at("adminer").versions == V{{"", "5.4.1"}});  // one version kept, like phpMyAdmin (D35)
 }
+
+TEST_CASE("updates: a version another platform doesn't have yet is noted, still offered (D37.9)") {
+    std::vector<UpdateRow> rows(4);
+    rows[0].runtime = "php";
+    rows[0].series = "8.5";
+    rows[0].listed = "8.5.13";
+    rows[0].latest = "8.5.14";
+    rows[0].kind = UpdateKind::Update;
+    rows[0].ticked = true;
+    rows[1].runtime = "php@linux-x64";
+    rows[1].series = "8.5";
+    rows[1].listed = "8.5.13";
+    rows[1].latest = "8.5.13";
+    rows[2].runtime = "php";
+    rows[2].series = "8.4";
+    rows[2].listed = "8.4.28";
+    rows[2].latest = "8.4.28";
+    rows[3].runtime = "php@linux-x64";
+    rows[3].series = "8.4";
+    rows[3].listed = "8.4.28";
+    rows[3].latest = "8.4.28";
+    add_platform_notes(rows);
+    CHECK(rows[0].note == "Linux 8.5.14 not built yet: run the PHP workflow in floserver-runtimes");
+    CHECK(rows[0].ticked);
+    CHECK(rows[1].note.empty());
+    CHECK(rows[2].note.empty());
+    CHECK(rows[3].note.empty());
+
+    // A series one platform has and the other doesn't.
+    rows[2].series = "8.6";
+    rows[2].latest = "8.6.0";
+    rows[2].listed.clear();
+    rows[2].kind = UpdateKind::NewSeries;
+    add_platform_notes(rows);
+    CHECK(rows[2].note == "Linux 8.6.0 not built yet: run the PHP workflow in floserver-runtimes");
+    // Our build ahead of php.net: Windows isn't out yet.
+    rows[1].latest = "8.5.15";
+    add_platform_notes(rows);
+    CHECK(rows[1].note == "Windows 8.5.15 isn't on its site yet");
+    // A platform whose site couldn't be read says nothing about the other.
+    rows[1].kind = UpdateKind::Failed;
+    rows[3].kind = UpdateKind::Failed;
+    add_platform_notes(rows);
+    CHECK(rows[0].note.empty());
+}
