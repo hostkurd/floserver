@@ -856,4 +856,87 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
     return out;
 }
 
+bool version_newer(std::string_view a, std::string_view b) { return newer(a, b); }
+
+std::string platform_name(std::string_view platform) {
+    if (platform.empty() || platform == "any") {
+        return "";
+    }
+    if (platform == "windows-x64") {
+        return "Windows";
+    }
+    if (platform == "linux-x64") {
+        return "Linux";
+    }
+    if (platform == "macos-arm64") {
+        return "macOS";
+    }
+    if (platform == "macos-x64") {
+        return "macOS Intel";
+    }
+    if (const auto dash = platform.find('-'); dash != std::string_view::npos) {
+        std::string os(platform.substr(0, dash));
+        os = os == "linux" ? "Linux" : os == "windows" ? "Windows" : os == "macos" ? "macOS" : os;
+        return os + " " + std::string(platform.substr(dash + 1));
+    }
+    return std::string(platform);
+}
+
+
+void add_platform_notes(std::vector<UpdateRow>& rows) {
+    // base runtime -> platform -> series -> the site's newest; and the
+    // platforms whose site couldn't be read (nothing is known of them).
+    std::map<std::string, std::map<std::string, std::map<std::string, std::string>>> latest;
+    std::map<std::string, std::set<std::string>> failed;
+    for (const UpdateRow& r : rows) {
+        const ListKey k = split_list_key(r.runtime);
+        if (r.kind == UpdateKind::Failed) {
+            failed[k.runtime].insert(k.platform);
+        } else if (!r.latest.empty()) {
+            latest[k.runtime][k.platform][r.series] = r.latest;
+        }
+    }
+    for (UpdateRow& r : rows) {
+        if (r.kind == UpdateKind::Failed || r.latest.empty()) {
+            continue;
+        }
+        const ListKey k = split_list_key(r.runtime);
+        const auto platforms = latest.find(k.runtime);
+        if (platforms == latest.end()) {
+            continue;
+        }
+        std::string runtime_name = runtime_title(k.runtime, "", "");
+        while (!runtime_name.empty() && runtime_name.back() == ' ') {
+            runtime_name.pop_back();
+        }
+        std::string note;
+        for (const auto& [platform, series] : platforms->second) {
+            if (platform == k.platform || failed[k.runtime].contains(platform)) {
+                continue;
+            }
+            const auto other = series.find(r.series);
+            // A series the other platform never had is only news for a new series.
+            if (other == series.end() ? r.kind != UpdateKind::NewSeries : !newer(r.latest, other->second)) {
+                continue;
+            }
+            const std::string name = platform.empty() ? std::string("Windows") : platform_name(platform);
+            if (!note.empty()) {
+                note += "; ";
+            }
+            // Windows files come from their official sites; the others are our builds.
+            note += name;
+            note += ' ';
+            note += r.latest;
+            if (platform.empty()) {
+                note += " isn't on its site yet";
+            } else {
+                note += " not built yet: run the ";
+                note += runtime_name;
+                note += " workflow in floserver-runtimes";
+            }
+        }
+        r.note = std::move(note);
+    }
+}
+
 }  // namespace floserver::manifest_tool
