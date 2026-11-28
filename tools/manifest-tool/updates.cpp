@@ -858,6 +858,31 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
 
 bool version_newer(std::string_view a, std::string_view b) { return newer(a, b); }
 
+std::string platform_name(std::string_view platform) {
+    if (platform.empty() || platform == "any") {
+        return "";
+    }
+    if (platform == "windows-x64") {
+        return "Windows";
+    }
+    if (platform == "linux-x64") {
+        return "Linux";
+    }
+    if (platform == "macos-arm64") {
+        return "macOS";
+    }
+    if (platform == "macos-x64") {
+        return "macOS Intel";
+    }
+    if (const auto dash = platform.find('-'); dash != std::string_view::npos) {
+        std::string os(platform.substr(0, dash));
+        os = os == "linux" ? "Linux" : os == "windows" ? "Windows" : os == "macos" ? "macOS" : os;
+        return os + " " + std::string(platform.substr(dash + 1));
+    }
+    return std::string(platform);
+}
+
+
 void add_platform_notes(std::vector<UpdateRow>& rows) {
     // base runtime -> platform -> series -> the site's newest; and the
     // platforms whose site couldn't be read (nothing is known of them).
@@ -890,13 +915,11 @@ void add_platform_notes(std::vector<UpdateRow>& rows) {
                 continue;
             }
             const auto other = series.find(r.series);
-            if (other != series.end() && !newer(r.latest, other->second)) {
+            // A series the other platform never had is only news for a new series.
+            if (other == series.end() ? r.kind != UpdateKind::NewSeries : !newer(r.latest, other->second)) {
                 continue;
             }
-            const std::string name = platform.empty() ? std::string("Windows")
-                                     : platform.starts_with("linux-") ? std::string("Linux")
-                                     : platform.starts_with("macos-") ? std::string("macOS")
-                                                                      : platform;
+            const std::string name = platform.empty() ? std::string("Windows") : platform_name(platform);
             if (!note.empty()) {
                 note += "; ";
             }

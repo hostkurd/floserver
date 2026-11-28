@@ -255,21 +255,26 @@ void mark_live_lists(const std::filesystem::path& folder, const LiveList& live, 
     }
 }
 
+// What the lists use: the live list, the next list, and the lists signed
+// here that aren't live yet (they may still go up: Go live, or by hand).
+std::set<std::string> paths_in_use(const CleanupInput& input) {
+    std::set<std::string> in_use(input.live_paths.begin(), input.live_paths.end());
+    in_use.insert(input.next_paths.begin(), input.next_paths.end());
+    for (const SavedList& s : input.saved) {
+        if (s.sequence > input.live_sequence) {
+            in_use.insert(s.paths.begin(), s.paths.end());
+        }
+    }
+    return in_use;
+}
+
 std::vector<CleanupRow> plan_cleanup(const CleanupInput& input) {
     using std::chrono::sys_seconds;
     // Without the live list, what is in use can't be told.
     if (input.live_sequence <= 0 || input.live_paths.empty()) {
         return {};
     }
-    std::set<std::string> in_use(input.live_paths.begin(), input.live_paths.end());
-    in_use.insert(input.next_paths.begin(), input.next_paths.end());
-    // A list signed here that isn't live yet may still go up (Go live, or
-    // by hand): its files are in use too.
-    for (const SavedList& s : input.saved) {
-        if (s.sequence > input.live_sequence) {
-            in_use.insert(s.paths.begin(), s.paths.end());
-        }
-    }
+    const std::set<std::string> in_use = paths_in_use(input);
 
     // GPL: a source archive stays while a binary of its runtime and version
     // stays on the CDN: one listed, or one Clean up never offers (another
@@ -562,9 +567,9 @@ std::string trimmed_title(std::string_view runtime, std::string_view version) {
 
 int kind_rank(CleanupKind k) {
     switch (k) {
-    case CleanupKind::Wait:
-        return 3;
     case CleanupKind::Unknown:
+        return 3;  // as plan_cleanup orders them: unknown is the most careful
+    case CleanupKind::Wait:
         return 2;
     case CleanupKind::Ready:
         return 1;
@@ -586,33 +591,8 @@ void add_note(std::string& note, std::string_view part) {
 
 }  // namespace
 
-std::string platform_name(std::string_view platform) {
-    if (platform.empty() || platform == "any") {
-        return "";
-    }
-    if (platform == "windows-x64") {
-        return "Windows";
-    }
-    if (platform == "linux-x64") {
-        return "Linux";
-    }
-    if (platform == "macos-arm64") {
-        return "macOS";
-    }
-    if (platform == "macos-x64") {
-        return "macOS Intel";
-    }
-    if (const auto dash = platform.find('-'); dash != std::string_view::npos) {
-        std::string os(platform.substr(0, dash));
-        os = os == "linux" ? "Linux" : os == "windows" ? "Windows" : os == "macos" ? "macOS" : os;
-        return os + " " + std::string(platform.substr(dash + 1));
-    }
-    return std::string(platform);
-}
-
 std::vector<CleanupVersion> group_versions(const CleanupInput& input, const std::vector<CleanupRow>& rows) {
-    std::set<std::string> in_use(input.live_paths.begin(), input.live_paths.end());
-    in_use.insert(input.next_paths.begin(), input.next_paths.end());
+    const std::set<std::string> in_use = paths_in_use(input);
 
     // What the live and next lists offer, per runtime and series: the platforms.
     std::map<std::pair<std::string, std::string>, PlatformSet> expected;
@@ -706,8 +686,19 @@ std::vector<CleanupVersion> group_versions(const CleanupInput& input, const std:
             }
         }
         if (const auto listed = still_listed.find(folder); listed != still_listed.end()) {
-            add_note(v.note, names_of(listed->second, " and ") + " " + p.version +
-                                 (listed->second.size() == 1 ? " is still listed" : " are still listed"));
+            // A platform this row has too: the row holds its older builds.
+            PlatformSet older;
+            PlatformSet others;
+            for (const std::string& pl : listed->second) {
+                (platforms.contains(pl) ? older : others).insert(pl);
+            }
+            if (!older.empty()) {
+                add_note(v.note, "older " + names_of(older, " and ") + " build (the listed one stays)");
+            }
+            if (!others.empty()) {
+                add_note(v.note, names_of(others, " and ") + " " + p.version +
+                                     (others.size() == 1 ? " is still listed" : " are still listed"));
+            }
         }
         if (source && binaries) {
             add_note(v.note, "with its GPL source");
@@ -734,7 +725,14 @@ std::vector<CleanupVersion> group_versions(const CleanupInput& input, const std:
         if (order_of(a.kind) != order_of(b.kind)) {
             return order_of(a.kind) < order_of(b.kind);
         }
-        return a.folder < b.folder;
+        const auto ra = a.folder.substr(0, a.folder.find('/'));
+        const auto rb = b.folder.substr(0, b.folder.find('/'));
+        if (ra != rb) {
+            return ra < rb;
+        }
+        const auto va = a.folder.substr(a.folder.find('/') + 1);
+        const auto vb = b.folder.substr(b.folder.find('/') + 1);
+        return va != vb && version_newer(vb, va);  // older first: 8.5.9 before 8.5.10
     });
     return out;
 }
@@ -789,14 +787,24 @@ std::vector<PlatformGap> platform_gaps(const std::vector<std::string>& paths) {
             g.text = trimmed_title(runtime, series) + ":";
             bool first_part = true;
             PlatformSet lacking;
+            std::vector<std::string> extra_versions;  // besides the newest: "Windows 8.5.13"
             for (const std::string& platform : all) {
                 const auto have = per.find(platform);
                 std::string versions;
                 if (have == per.end()) {
                     versions = "none";
                 } else {
-                    for (const std::string& v : have->second) {
-                        versions += (versions.empty() ? "" : ", ") + v;
+                    std::vector<std::string> sorted(have->second.begin(), have->second.end());
+                    std::sort(sorted.begin(), sorted.end(),
+                              [](const std::string& x, const std::string& y) { return version_newer(y, x); });
+                    for (const std::string& v : sorted) {
+                        if (!versions.empty()) {
+                            versions += ", ";
+                        }
+                        versions += v;
+                        if (v != newest) {
+                            extra_versions.push_back(platform_name(platform) + " " + v);
+                        }
                     }
                 }
                 g.text += (first_part ? " " : " · ") + platform_name(platform) + " " + versions;
@@ -805,7 +813,16 @@ std::vector<PlatformGap> platform_gaps(const std::vector<std::string>& paths) {
                     lacking.insert(platform);
                 }
             }
-            g.add = names_of(lacking, " and ") + " " + newest;
+            if (!lacking.empty()) {
+                g.fix = "add " + names_of(lacking, " and ") + " " + newest;
+            } else {
+                // Every platform has the newest; one also has an older one.
+                std::string drop;
+                for (const std::string& e : extra_versions) {
+                    drop += (drop.empty() ? "" : " and ") + e;
+                }
+                g.fix = "remove " + drop;
+            }
             out.push_back(std::move(g));
         }
     }

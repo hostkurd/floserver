@@ -519,6 +519,16 @@ TEST_CASE("cleanup: one row per version, named by its platforms (D37.8)") {
     CHECK(it->kind == CleanupKind::Wait);
     CHECK_FALSE(it->ticked);
     CHECK(it->note == "wait: in the newest list signed on this PC");
+    // ...and an unknown file is more careful than a waiting one.
+    rows[1].kind = CleanupKind::Unknown;
+    rows[1].left.reset();
+    rows[1].note = "in no list saved on this PC";
+    const auto third = group_versions(in, rows);
+    const auto u = std::find_if(third.begin(), third.end(), [](const CleanupVersion& v) { return v.folder == "php/8.5.12"; });
+    REQUIRE(u != third.end());
+    CHECK(u->kind == CleanupKind::Unknown);
+    CHECK(left_text(*u, in.now) == "unknown");
+    CHECK(u->note == "in no list saved on this PC");
 
     CHECK(platform_name("windows-x64") == "Windows");
     CHECK(platform_name("linux-arm64") == "Linux arm64");
@@ -542,9 +552,74 @@ TEST_CASE("cleanup: platforms that differ in a list's series (D37.9)") {
     const auto gaps = platform_gaps(paths);
     REQUIRE(gaps.size() == 3);
     CHECK(gaps[0].text == "nginx 1.30: Windows 1.30.7 · Linux 1.30.8");
-    CHECK(gaps[0].add == "Windows 1.30.8");
+    CHECK(gaps[0].fix == "add Windows 1.30.8");
     CHECK(gaps[1].text == "PHP 8.3: Windows 8.3.37 · Linux none");
-    CHECK(gaps[1].add == "Linux 8.3.37");
+    CHECK(gaps[1].fix == "add Linux 8.3.37");
     CHECK(gaps[2].text == "PHP 8.5: Windows 8.5.14 · Linux 8.5.13");
-    CHECK(gaps[2].add == "Linux 8.5.14");
+    CHECK(gaps[2].fix == "add Linux 8.5.14");
+
+    // Every platform has the newest, one an older one too; versions in version order.
+    const auto extra = platform_gaps({"php/8.5.9/php-8.5.9-nts-Win32-vs17-x64.zip",
+                                      "php/8.5.10/php-8.5.10-nts-Win32-vs17-x64.zip",
+                                      "php/8.5.10/php-8.5.10-1-linux-x64.tar.gz"});
+    REQUIRE(extra.size() == 1);
+    CHECK(extra[0].text == "PHP 8.5: Windows 8.5.9, 8.5.10 · Linux 8.5.10");
+    CHECK(extra[0].fix == "remove Windows 8.5.9");
+}
+
+TEST_CASE("cleanup: versions from plan_cleanup itself; older builds; orphans only where a series has more platforms") {
+    constexpr const char* kLin8513new = "php/8.5.13/php-8.5.13-2-linux-x64.tar.gz";
+    CleanupInput in;
+    in.now = at("2026-11-28T12:00:00Z");
+    in.wait = days{1};
+    in.live_sequence = 21;
+    in.objects = {obj("manifest.json", 10, "2026-11-26T00:00:00.000Z"), obj(kWin8512), obj(kLin8512),
+                  obj(kWin8513), obj(kLin8513), obj(kLin8513new),
+                  obj("php/8.3.30/php-8.3.30-nts-Win32-vs16-x64.zip")};
+    // 8.5 is listed for Windows and Linux; 8.3 for Windows only.
+    in.live_paths = {kWin8513, kLin8513new, "php/8.3.31/php-8.3.31-nts-Win32-vs16-x64.zip"};
+    in.saved = {saved(20, "2026-11-01T00:00:00Z", {kWin8512, kLin8512, kLin8513, "php/8.3.30/php-8.3.30-nts-Win32-vs16-x64.zip"}),
+                saved(21, "2026-11-26T00:00:00Z", in.live_paths)};
+    const auto rows = plan_cleanup(in);
+    const auto versions = group_versions(in, rows);
+    std::map<std::string, CleanupVersion> by;
+    for (const CleanupVersion& v : versions) {
+        by[v.folder] = v;
+    }
+    REQUIRE(by.size() == 3);
+    // Every offered file is in exactly one version.
+    std::size_t files = 0;
+    for (const CleanupVersion& v : versions) {
+        files += v.files.size();
+        for (const std::size_t f : v.files) {
+            CHECK(rows[f].path.starts_with(v.folder + "/"));
+        }
+    }
+    CHECK(files == rows.size());
+    CHECK(by.at("php/8.5.12").title == "PHP 8.5.12 (Windows, Linux)");
+    CHECK(by.at("php/8.5.12").ticked);
+    // An older build beside the listed one.
+    CHECK(by.at("php/8.5.13").title == "PHP 8.5.13 (Linux)");
+    CHECK(by.at("php/8.5.13").note == "older Linux build (the listed one stays) · Windows 8.5.13 is still listed");
+    CHECK_FALSE(by.at("php/8.5.13").orphan);
+    // 8.3 is listed for Windows only: no orphan, though PHP has Linux in another series.
+    CHECK_FALSE(by.at("php/8.3.30").orphan);
+    CHECK(by.at("php/8.3.30").title == "PHP 8.3.30 (Windows)");
+}
+
+TEST_CASE("cleanup: offered binaries and a kept source in one folder stay two rows") {
+    CleanupInput in;
+    in.live_sequence = 5;
+    in.live_paths = {kMaria14};
+    in.objects = {obj(kMaria14), obj(kMaria14Src), obj("mariadb/11.4.14/mariadb-11.4.14-winx64-debug.zip")};
+    const std::vector<CleanupRow> rows = {
+        file_row("mariadb/11.4.14/mariadb-11.4.14-winx64-debug.zip", CleanupKind::Ready, "MariaDB 11.4.14"),
+        file_row(kMaria14Src, CleanupKind::Kept, "MariaDB 11.4.14 source", true, 100, "kept: a MariaDB 11.4.14 binary stays"),
+    };
+    const auto versions = group_versions(in, rows);
+    REQUIRE(versions.size() == 2);
+    CHECK(versions[0].kind == CleanupKind::Ready);
+    CHECK(versions[0].files == std::vector<std::size_t>{0});
+    CHECK(versions[1].kind == CleanupKind::Kept);
+    CHECK(versions[1].files == std::vector<std::size_t>{1});
 }

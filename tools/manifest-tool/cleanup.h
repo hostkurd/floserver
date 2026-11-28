@@ -8,6 +8,7 @@
 #include "golive.h"
 #include "publish.h"
 #include "r2.h"
+#include "updates.h"
 
 #include "floserver/core/http.h"
 
@@ -108,9 +109,6 @@ struct CleanupInput {
 
 // --- D37.8 / D37.9: one row per version, orphans ---------------------------
 
-// "Windows", "Linux", "Linux arm64", "macOS", "macOS Intel"; "" for "any".
-[[nodiscard]] std::string platform_name(std::string_view platform);
-
 // One version on R2: the files of one folder (<runtime>/<version>/) that
 // Clean up offers, every platform, older builds of ours and the GPL source
 // together. A source that must stay (Kept) is a row of its own.
@@ -142,7 +140,7 @@ struct PlatformGap {
     std::string runtime;  // "nginx"
     std::string series;   // "1.30"
     std::string text;     // "nginx 1.30: Windows 1.30.7 · Linux 1.30.8"
-    std::string add;      // what would make it whole: "Windows 1.30.8"
+    std::string fix;      // what would make it whole: "add Windows 1.30.8", "remove Windows 8.5.13"
 };
 [[nodiscard]] std::vector<PlatformGap> platform_gaps(const std::vector<std::string>& paths);
 

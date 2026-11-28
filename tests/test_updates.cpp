@@ -301,6 +301,7 @@ TEST_CASE("updates: a version another platform doesn't have yet is noted, still 
     rows[2].kind = UpdateKind::NewSeries;
     add_platform_notes(rows);
     CHECK(rows[2].note == "Linux 8.6.0 not built yet: run the PHP workflow in floserver-runtimes");
+    CHECK(rows[3].note.empty());  // Linux 8.4 with no Windows 8.4 row: no news
     // Our build ahead of php.net: Windows isn't out yet.
     rows[1].latest = "8.5.15";
     add_platform_notes(rows);

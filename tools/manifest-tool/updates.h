@@ -153,6 +153,9 @@ struct UpdateRow {
 // in floserver-runtimes"). The update is still offered.
 void add_platform_notes(std::vector<UpdateRow>& rows);
 
+// "Windows", "Linux", "Linux arm64", "macOS", "macOS Intel"; "" for "any".
+[[nodiscard]] std::string platform_name(std::string_view platform);
+
 // Whether a is a newer version than b ("8.5.14" over "8.5.9").
 [[nodiscard]] bool version_newer(std::string_view a, std::string_view b);
 
