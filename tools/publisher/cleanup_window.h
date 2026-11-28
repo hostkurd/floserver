@@ -62,7 +62,9 @@ private:
     void stop_worker();
     void checked(CleanupCheck& found);
     void fill();
-    void refresh_row(std::size_t row);
+    void refresh_row(std::size_t version);
+    void set_tick(std::size_t version, bool ticked);
+    [[nodiscard]] std::wstring version_text(std::size_t version, COLORREF* color) const;
     void delete_selected();
     void step(const CleanupStep& s);
     void ran(const CleanupRun& run);
@@ -70,7 +72,7 @@ private:
     void tick_all(bool ticked);
     void ticks_changed();
     void update_summary();
-    [[nodiscard]] bool tickable(std::size_t row) const;
+    [[nodiscard]] bool tickable(std::size_t version) const;
     LRESULT custom_draw(NMLVCUSTOMDRAW* cd) const;
     [[nodiscard]] int px(int dip) const { return MulDiv(dip, static_cast<int>(dpi_), 96); }
 
@@ -83,10 +85,11 @@ private:
     UINT dpi_ = 96;
     UINT dpi_before_ = 96;  // for the columns at a DPI change
 
-    std::vector<manifest_tool::CleanupRow> rows_;
-    std::vector<std::string> plan_notes_;  // each row's note as planned (tie_sources may change it)
-    std::vector<Outcome> outcome_;
-    std::vector<std::wstring> outcome_text_;
+    std::vector<manifest_tool::CleanupRow> rows_;          // the files
+    std::vector<manifest_tool::CleanupVersion> versions_;  // the list's rows (D37.8)
+    std::vector<std::size_t> version_of_;                  // file -> its version
+    std::vector<Outcome> outcome_;                         // per file
+    std::vector<std::wstring> outcome_text_;               // per file: its problem
     std::thread worker_;
     std::atomic<bool> cancel_{false};
     bool checking_ = false;
