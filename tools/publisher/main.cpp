@@ -491,6 +491,8 @@ void Publisher::layout() {
     if (warning_h > 0) {
         put(platform_warning_, fx, list_bottom + px(8), fw, warning_h);
     }
+    // No room at all (a window below its minimum size): out of the way.
+    ShowWindow(platform_warning_, warning_h > 0 ? SW_SHOW : SW_HIDE);
     // The file column takes what the others leave.
     const int fixed = ListView_GetColumnWidth(list_, 0) + ListView_GetColumnWidth(list_, 2) +
                       ListView_GetColumnWidth(list_, 3) + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi_) + px(4);
@@ -1658,6 +1660,17 @@ void Publisher::publish() {
                                       L"FloServer Publisher", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
             }
             if (pressed != IDOK || busy_ || live_busy_) {
+                return;
+            }
+            // Updates may have added files while it asked: sign only what was shown.
+            std::vector<std::string> now;
+            now.reserve(files_.size());
+            for (const mt::PublishFile& f : files_) {
+                now.push_back(f.path);
+            }
+            if (now != paths) {
+                MessageBoxW(hwnd_, L"The next list changed while you were asked. Press Publish again.",
+                            L"FloServer Publisher", MB_OK | MB_ICONINFORMATION);
                 return;
             }
         }
