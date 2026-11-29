@@ -999,12 +999,51 @@ std::optional<json> ProjectService::php_get(const std::string& series_text, Serv
 
     json out = {{"series", *series}, {"version", php != nullptr ? json(php->version) : json(nullptr)}};
 
-    // Extensions: on Windows the ones the install has (ext/php_*.dll); with
-    // builds that come with their extensions, the base list as it is.
+    // Extensions: on Windows the ones the install has (ext/php_*.dll). With
+    // our Linux and macOS builds (D38.3), the built-in ones, always on, and
+    // the ext/*.so ones to turn on. Builds that can't be asked: the base list
+    // as it is.
     const auto& base = base_php_extensions();
-    const auto available = php != nullptr ? available_php_extensions(php->dir) : std::nullopt;
+    const std::optional<std::vector<std::string>> built_in = php != nullptr ? built_in_extensions(*php) : std::nullopt;
+    auto available = php != nullptr ? available_php_extensions(php->dir) : std::nullopt;
+#ifndef _WIN32
+    if (!built_in) {
+        available.reset();  // a PHP that can't say what's built in: the base list, as it is
+    }
+#endif
     out["extensions_fixed"] = !available.has_value();
     json list = json::array();
+    if (built_in && available) {
+        json items = json::array();
+        const auto is_built_in = [&built_in](const std::string& e) {
+            return std::binary_search(built_in->begin(), built_in->end(), e);
+        };
+        for (const std::string& e : *built_in) {
+            items.push_back({{"name", e}, {"on", true}, {"base", std::find(base.begin(), base.end(), e) != base.end()},
+                            {"always_on", true}});
+        }
+        std::set<std::string> others(available->begin(), available->end());
+        for (const auto& [e, want] : settings.extensions) {
+            if (want && !is_built_in(e)) {
+                others.insert(e);  // turned on, though this PHP lacks it: shown as missing
+            }
+        }
+        for (const std::string& e : others) {
+            if (is_built_in(e) || e == "opcache") {
+                continue;
+            }
+            const auto it = settings.extensions.find(e);
+            json item = {{"name", e}, {"on", it != settings.extensions.end() && it->second}, {"base", false}};
+            if (std::find(available->begin(), available->end(), e) == available->end()) {
+                item["missing"] = true;
+            }
+            items.push_back(std::move(item));
+        }
+        if (!system_ca_bundle()) {
+            out["no_ca_bundle"] = true;  // https:// from PHP fails until the system has root certificates
+        }
+        out["extensions"] = std::move(items);
+    } else {
     const auto is_base = [&base](const std::string& e) { return std::find(base.begin(), base.end(), e) != base.end(); };
     const auto on = [&](const std::string& e) {
         const auto it = settings.extensions.find(e);
@@ -1039,6 +1078,7 @@ std::optional<json> ProjectService::php_get(const std::string& series_text, Serv
         }
     }
     out["extensions"] = std::move(list);
+    }
 
     json ini = json::object();
     for (const auto& [k, v] : php_ini_defaults()) {
@@ -1096,6 +1136,37 @@ std::optional<json> ProjectService::php_get(const std::string& series_text, Serv
     return out;
 }
 
+// D38.3: the extensions built into an installed PHP, cached beside its
+// series' custom.ini; nothing on Windows or when its CLI can't say.
+std::optional<std::vector<std::string>> ProjectService::built_in_extensions(const InstalledRuntime& php) const {
+#ifdef _WIN32
+    (void)php;
+    return std::nullopt;
+#else
+    const std::string dir = path_to_utf8(php.dir);
+    {
+        const std::lock_guard lock(known_mutex_);
+        if (built_in_failed_.contains(dir)) {
+            return std::nullopt;
+        }
+    }
+    const auto series = php_series_of(php.version);
+    if (!series) {
+        return std::nullopt;
+    }
+    const fs::path cache = php_custom_ini_file(data_dir_, *series).parent_path() /
+                           path_from_utf8("built-in-ext-" + path_to_utf8(php.dir.filename()) + ".json");
+    std::string error;
+    bool timed_out = false;
+    auto names = built_in_php_extensions(php.dir, cache, error, timed_out);
+    if (!names && !timed_out) {
+        const std::lock_guard lock(known_mutex_);
+        built_in_failed_.insert(dir);  // not asked again while the service runs
+    }
+    return names;
+#endif
+}
+
 std::optional<json> ProjectService::php_set(const std::string& series_text, const json& extensions, const json& ini,
                                             ServiceRefusal& refusal) {
     const auto series = request_series(series_text, refusal);
@@ -1120,6 +1191,14 @@ std::optional<json> ProjectService::php_set(const std::string& series_text, cons
         const auto found = all.find(*series);
         PhpSeriesSettings settings = found != all.end() ? found->second : PhpSeriesSettings{};
         const auto& base = base_php_extensions();
+        // D38.3: a built-in extension can't be turned off.
+        std::optional<std::vector<std::string>> built_in;
+        if (extensions.is_object()) {
+            const auto installed = list_installed(runtimes_dir(data_dir_));
+            if (const InstalledRuntime* php = best_installed(installed, "php", *series)) {
+                built_in = built_in_extensions(*php);
+            }
+        }
         if (extensions.is_object()) {
             for (const auto& [name, value] : extensions.items()) {
                 if (!is_php_extension_name(name)) {
@@ -1132,6 +1211,10 @@ std::optional<json> ProjectService::php_set(const std::string& series_text, cons
                 }
                 if (!value.is_null() && !value.is_boolean()) {
                     refusal = {"bad_params", "extension " + name + " is true, false or null"};
+                    return std::nullopt;
+                }
+                if (value.is_boolean() && !value.get<bool>() && built_in && std::binary_search(built_in->begin(), built_in->end(), name)) {
+                    refusal = {"bad_params", name + " is built into PHP " + *series + " here: it's always on"};
                     return std::nullopt;
                 }
                 const bool is_base = std::find(base.begin(), base.end(), name) != base.end();

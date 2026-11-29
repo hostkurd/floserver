@@ -5,6 +5,7 @@
 #include "floserver/core/paths.h"
 #include "floserver/core/php_pool.h"
 #include "floserver/core/php_settings.h"
+#include "floserver/core/process.h"
 #include "floserver/core/project_service.h"
 #include "floserver/core/runtime_store.h"
 #include "floserver/core/shared_sites.h"
@@ -17,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 
 using namespace floserver::core;
 namespace fs = std::filesystem;
@@ -568,6 +570,142 @@ fs::path fake_php(const fs::path& data, const std::string& version, const std::s
 }
 
 }  // namespace
+
+TEST_CASE("Linux PHP (D38.3): built-in extensions, ext/*.so, root certificates") {
+    const TempDir data;
+    // A php that lists what's built in, as `php -n -r ...` does.
+    const fs::path dir = fake_php(data.path(), "8.5.13",
+                                  "printf '%s' '[\"core\",\"date\",\"pdo_mysql\",\"gd\",\"zend opcache\",\"gd\"]' > \"$4\"\n");
+    test_util::write_file(dir / "ext" / "xdebug.so", "");
+    test_util::write_file(dir / "ext" / "redis.so", "");
+    test_util::write_file(dir / "ext" / "pcov.so", "");
+
+    CHECK(php_extensions_in(dir / "ext") == std::vector<std::string>{"pcov", "redis", "xdebug"});
+    CHECK(available_php_extensions(dir) == std::vector<std::string>{"pcov", "redis", "xdebug"});
+    CHECK(available_php_extensions(data.path() / "none") == std::vector<std::string>{});
+
+    // Asked once, sorted, odd names left out, then read from the cache.
+    const fs::path cache = data.path() / "php" / "8.5" / "built-in-ext-8.5.13.json";
+    std::string error;
+    bool timed_out = false;
+    const auto built_in = built_in_php_extensions(dir, cache, error, timed_out);
+    REQUIRE_MESSAGE(built_in, error);
+    CHECK(*built_in == std::vector<std::string>{"core", "date", "gd", "pdo_mysql"});
+    CHECK(fs::is_regular_file(cache));
+    test_util::write_file(dir / "bin" / "php", "#!/bin/sh\nexit 1\n");
+    CHECK(built_in_php_extensions(dir, cache, error, timed_out) == built_in);
+
+    // The certificates: the first candidate that's a file with something in it.
+    test_util::write_file(data.path() / "ca" / "empty.pem", "");
+    test_util::write_file(data.path() / "ca" / "bundle.pem", "-----BEGIN CERTIFICATE-----\n");
+    CHECK(system_ca_bundle({data.path() / "ca" / "missing.pem", data.path() / "ca" / "empty.pem",
+                            data.path() / "ca" / "bundle.pem"}) == data.path() / "ca" / "bundle.pem");
+    CHECK_FALSE(system_ca_bundle({data.path() / "ca" / "missing.pem"}));
+
+    // php.ini: extension_dir, the .so ones by full path, built-in ones not named.
+    PhpIniSettings settings;
+    settings.extensions = {"bcmath", "redis", "xdebug"};
+    const PhpIniResult ini = make_php_ini(dir, settings, data.path() / "errors.log");
+    const std::string ext = (dir / "ext").generic_string();
+    CHECK(at(ini.text, "extension_dir = \"" + ext + "\"") != std::string::npos);
+    CHECK(at(ini.text, "zend_extension = \"" + ext + "/xdebug.so\"") != std::string::npos);
+    CHECK(at(ini.text, "extension = \"" + ext + "/redis.so\"") != std::string::npos);
+    CHECK(at(ini.text, "bcmath") == std::string::npos);
+    CHECK(at(ini.text, "pcov") == std::string::npos);
+    CHECK(ini.missing.empty());
+    if (const auto ca = system_ca_bundle()) {
+        CHECK(at(ini.text, "openssl.cafile = \"" + ca->generic_string() + "\"") != std::string::npos);
+        CHECK(at(ini.text, "curl.cainfo = \"" + ca->generic_string() + "\"") != std::string::npos);
+        CHECK(at(ini.text, "openssl.cafile") < at(ini.text, "zend_extension"));  // before the user's values
+    }
+
+    // The service: built-in ones always on, the .so ones to turn on.
+    ProjectService service(data.path());
+    ServiceRefusal refusal;
+    fs::remove(cache);
+    test_util::write_file(dir / "bin" / "php", "#!/bin/sh\nprintf '%s' '[\"core\",\"gd\",\"pdo_mysql\"]' > \"$4\"\n");
+    auto got = service.php_get("8.5", refusal);
+    REQUIRE(got);
+    CHECK((*got)["extensions_fixed"] == false);
+    std::map<std::string, json> by;
+    for (const auto& e : (*got)["extensions"]) {
+        by[e["name"].get<std::string>()] = e;
+    }
+    CHECK(by.size() == 6);
+    CHECK(by.at("gd")["always_on"] == true);
+    CHECK(by.at("gd")["base"] == true);
+    CHECK(by.at("core")["always_on"] == true);
+    CHECK(by.at("core")["base"] == false);
+    CHECK(by.at("xdebug")["on"] == false);
+    CHECK_FALSE(by.at("xdebug").contains("always_on"));
+    CHECK_FALSE(by.contains("opcache"));
+
+    // A built-in one can't be turned off; a .so one turns on.
+    CHECK_FALSE(service.php_set("8.5", {{"gd", false}}, nullptr, refusal));
+    CHECK(refusal.message == "gd is built into PHP 8.5 here: it's always on");
+    REQUIRE(service.php_set("8.5", {{"xdebug", true}, {"imap", true}}, nullptr, refusal));
+    got = service.php_get("8.5", refusal);
+    REQUIRE(got);
+    by.clear();
+    for (const auto& e : (*got)["extensions"]) {
+        by[e["name"].get<std::string>()] = e;
+    }
+    CHECK(by.at("xdebug")["on"] == true);
+    // Turned on, but neither built in nor in ext/: shown as missing.
+    CHECK(by.at("imap")["missing"] == true);
+}
+
+// D38: with FLOSERVER_TEST_PHP_DIR set to one of our real Linux builds
+// (runtimes/php/<version> as unpacked), its built-ins and ext/*.so load as
+// FloServer writes them. Skipped otherwise. FLOSERVER_TEST_HTTPS=1 also
+// fetches https://cdn.floserver.org through the certificates set.
+TEST_CASE("a real PHP build (FLOSERVER_TEST_PHP_DIR): built-ins, ext/*.so, certificates") {
+    const char* real = std::getenv("FLOSERVER_TEST_PHP_DIR");  // NOLINT(concurrency-mt-unsafe)
+    if (real == nullptr || *real == '\0') {
+        MESSAGE("FLOSERVER_TEST_PHP_DIR isn't set; skipped");
+        return;
+    }
+    const fs::path dir = real;
+    const TempDir tmp;
+    std::string error;
+    bool timed_out = false;
+    const auto built_in = built_in_php_extensions(dir, tmp.path() / "built-in-ext.json", error, timed_out);
+    REQUIRE_MESSAGE(built_in, error);
+    for (const char* e : {"curl", "mbstring", "openssl", "pdo_mysql", "intl", "gd", "zip", "sodium"}) {
+        INFO(e);
+        CHECK(std::binary_search(built_in->begin(), built_in->end(), std::string(e)));
+    }
+    for (const char* e : {"xdebug", "redis", "pcov"}) {
+        INFO(e);
+        CHECK_FALSE(std::binary_search(built_in->begin(), built_in->end(), std::string(e)));
+    }
+    CHECK(available_php_extensions(dir) == std::vector<std::string>{"pcov", "redis", "xdebug"});
+
+    PhpIniSettings settings;
+    settings.extensions = {"pcov", "redis", "xdebug"};
+    const PhpIniResult made = make_php_ini(dir, settings, tmp.path() / "errors.log");
+    const fs::path ini = tmp.path() / "php.ini";
+    test_util::write_file(ini, made.text);
+    const auto php = php_cli_program(dir);
+    REQUIRE(php);
+    const fs::path out = tmp.path() / "out.json";
+    const bool https = std::getenv("FLOSERVER_TEST_HTTPS") != nullptr;  // NOLINT(concurrency-mt-unsafe)
+    const std::string code =
+        std::string("file_put_contents($argv[1], json_encode([extension_loaded('xdebug'), extension_loaded('redis'), "
+                    "extension_loaded('pcov'), ini_get('openssl.cafile'), ") +
+        (https ? "strlen((string)@file_get_contents('https://cdn.floserver.org/manifest.json.sig')) > 0" : "true") +
+        "]));";
+    (void)run_and_wait(*php, {"-c", path_to_utf8(ini), "-r", code, path_to_utf8(out)}, std::chrono::seconds{60}, error);
+    const json got = json::parse(test_util::read_file(out), nullptr, false);
+    REQUIRE_MESSAGE(got.is_array(), test_util::read_file(tmp.path() / "errors.log"));
+    CHECK(got[0] == true);
+    CHECK(got[1] == true);
+    CHECK(got[2] == true);
+    if (const auto ca = system_ca_bundle()) {
+        CHECK(got[3] == path_to_utf8(*ca));
+    }
+    CHECK(got[4] == true);
+}
 
 TEST_CASE("the php.ini names: a php that gets stuck is stopped, one that fails is asked once more") {
     const TempDir data;
