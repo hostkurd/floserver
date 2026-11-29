@@ -212,6 +212,11 @@ std::optional<int> WebService::run_nginx(std::vector<std::string> args, const fs
     ChildOptions o;
     o.program = *program;
     o.args = {"-p", "./"};
+#ifndef _WIN32
+    // D38.4: errors before nginx reads its config go here too, not to a path
+    // built into another nginx (/var/log/nginx).
+    o.args.insert(o.args.end(), {"-e", "logs/nginx-error.log"});
+#endif
     o.args.insert(o.args.end(), args.begin(), args.end());
     o.working_dir = work_;
     o.output_log = log;
@@ -256,6 +261,7 @@ bool WebService::start_nginx_locked(std::string& error) {
     o.program = *program;
     o.args = {"-p", "./", "-c", "nginx.conf"};
 #ifndef _WIN32
+    o.args.insert(o.args.end(), {"-e", "logs/nginx-error.log"});  // D38.4, as in run_nginx
     o.args.insert(o.args.end(), {"-g", "daemon off;"});  // stays our child, in our process group
 #endif
     o.working_dir = work_;
