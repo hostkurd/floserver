@@ -1044,40 +1044,40 @@ std::optional<json> ProjectService::php_get(const std::string& series_text, Serv
         }
         out["extensions"] = std::move(items);
     } else {
-    const auto is_base = [&base](const std::string& e) { return std::find(base.begin(), base.end(), e) != base.end(); };
-    const auto on = [&](const std::string& e) {
-        const auto it = settings.extensions.find(e);
-        return it != settings.extensions.end() ? it->second : is_base(e);
-    };
-    const auto has = [&available](const std::string& e) {
-        return !available || std::find(available->begin(), available->end(), e) != available->end();
-    };
-    for (const std::string& e : base) {
-        json item = {{"name", e}, {"on", available ? on(e) : true}, {"base", true}};
-        if (!has(e)) {
-            item["missing"] = true;
-        }
-        list.push_back(std::move(item));
-    }
-    if (available) {
-        std::set<std::string> others(available->begin(), available->end());
-        for (const auto& [e, want] : settings.extensions) {
-            if (want) {
-                others.insert(e);  // turned on, even if this install lacks it: shown as missing
-            }
-        }
-        for (const std::string& e : others) {
-            if (is_base(e) || e == "opcache") {
-                continue;
-            }
-            json item = {{"name", e}, {"on", on(e)}, {"base", false}};
+        const auto is_base = [&base](const std::string& e) { return std::find(base.begin(), base.end(), e) != base.end(); };
+        const auto on = [&](const std::string& e) {
+            const auto it = settings.extensions.find(e);
+            return it != settings.extensions.end() ? it->second : is_base(e);
+        };
+        const auto has = [&available](const std::string& e) {
+            return !available || std::find(available->begin(), available->end(), e) != available->end();
+        };
+        for (const std::string& e : base) {
+            json item = {{"name", e}, {"on", available ? on(e) : true}, {"base", true}};
             if (!has(e)) {
                 item["missing"] = true;
             }
             list.push_back(std::move(item));
         }
-    }
-    out["extensions"] = std::move(list);
+        if (available) {
+            std::set<std::string> others(available->begin(), available->end());
+            for (const auto& [e, want] : settings.extensions) {
+                if (want) {
+                    others.insert(e);  // turned on, even if this install lacks it: shown as missing
+                }
+            }
+            for (const std::string& e : others) {
+                if (is_base(e) || e == "opcache") {
+                    continue;
+                }
+                json item = {{"name", e}, {"on", on(e)}, {"base", false}};
+                if (!has(e)) {
+                    item["missing"] = true;
+                }
+                list.push_back(std::move(item));
+            }
+        }
+        out["extensions"] = std::move(list);
     }
 
     json ini = json::object();
@@ -1181,6 +1181,17 @@ std::optional<json> ProjectService::php_set(const std::string& series_text, cons
         refusal = {"bad_params", R"(ini is an object such as {"memory_limit": "1G"})"};
         return std::nullopt;
     }
+    // D38.3: a built-in extension can't be turned off. Asked before taking
+    // the lock: the first time, its php runs (up to 10 s).
+    std::optional<std::vector<std::string>> built_in;
+#ifndef _WIN32
+    if (extensions.is_object()) {
+        const auto installed = list_installed(runtimes_dir(data_dir_));
+        if (const InstalledRuntime* php = best_installed(installed, "php", *series)) {
+            built_in = built_in_extensions(*php);
+        }
+    }
+#endif
     {
         const std::lock_guard lock(mutex_);
         auto config = load(refusal);
@@ -1191,14 +1202,6 @@ std::optional<json> ProjectService::php_set(const std::string& series_text, cons
         const auto found = all.find(*series);
         PhpSeriesSettings settings = found != all.end() ? found->second : PhpSeriesSettings{};
         const auto& base = base_php_extensions();
-        // D38.3: a built-in extension can't be turned off.
-        std::optional<std::vector<std::string>> built_in;
-        if (extensions.is_object()) {
-            const auto installed = list_installed(runtimes_dir(data_dir_));
-            if (const InstalledRuntime* php = best_installed(installed, "php", *series)) {
-                built_in = built_in_extensions(*php);
-            }
-        }
         if (extensions.is_object()) {
             for (const auto& [name, value] : extensions.items()) {
                 if (!is_php_extension_name(name)) {
@@ -1213,7 +1216,8 @@ std::optional<json> ProjectService::php_set(const std::string& series_text, cons
                     refusal = {"bad_params", "extension " + name + " is true, false or null"};
                     return std::nullopt;
                 }
-                if (value.is_boolean() && !value.get<bool>() && built_in && std::binary_search(built_in->begin(), built_in->end(), name)) {
+                if (value.is_boolean() && !value.get<bool>() && built_in &&
+                    std::binary_search(built_in->begin(), built_in->end(), name)) {
                     refusal = {"bad_params", name + " is built into PHP " + *series + " here: it's always on"};
                     return std::nullopt;
                 }

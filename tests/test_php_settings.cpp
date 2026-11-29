@@ -149,7 +149,13 @@ TEST_CASE("ini keys and values are checked") {
 
 TEST_CASE("the extensions in an ext folder") {
     const TempDir tmp;
-    for (const char* f : {"php_gd.dll", "php_XDEBUG.dll", "php_pdo_pgsql.dll", "readme.txt", "php_.dll", "php_a-b.dll"}) {
+#ifdef _WIN32
+    for (const char* f : {"php_gd.dll", "php_XDEBUG.dll", "php_pdo_pgsql.dll", "readme.txt", "php_.dll", "php_a-b.dll",
+                          "redis.so"}) {
+#else
+    // Our Linux and macOS builds (D38.3): <name>.so.
+    for (const char* f : {"gd.so", "XDEBUG.so", "pdo_pgsql.so", "readme.txt", ".so", "a-b.so", "php_redis.dll"}) {
+#endif
         test_util::write_file(tmp.path() / f, "");
     }
     CHECK(php_extensions_in(tmp.path()) == std::vector<std::string>{"gd", "pdo_pgsql", "xdebug"});
@@ -576,7 +582,7 @@ TEST_CASE("Linux PHP (D38.3): built-in extensions, ext/*.so, root certificates")
     // A php that lists what's built in, as `php -n -r ...` does, into its
     // last argument (the output file; `for out` ends on the last one).
     const fs::path dir = fake_php(data.path(), "8.5.13",
-                                  "for out; do :; done\nprintf '%s' '[\"core\",\"date\",\"pdo_mysql\",\"gd\",\"zend opcache\",\"gd\"]' > \"$out\"\n");
+                                  "[ \"$1\" = -n ] || exit 1\nfor out; do :; done\nprintf '%s' '[\"core\",\"date\",\"pdo_mysql\",\"gd\",\"zend opcache\",\"gd\"]' > \"$out\"\n");
     test_util::write_file(dir / "ext" / "xdebug.so", "");
     test_util::write_file(dir / "ext" / "redis.so", "");
     test_util::write_file(dir / "ext" / "pcov.so", "");
@@ -585,14 +591,19 @@ TEST_CASE("Linux PHP (D38.3): built-in extensions, ext/*.so, root certificates")
     CHECK(available_php_extensions(dir) == std::vector<std::string>{"pcov", "redis", "xdebug"});
     CHECK(available_php_extensions(data.path() / "none") == std::vector<std::string>{});
 
-    // Asked once, sorted, odd names left out, then read from the cache.
+    // Asked once (with -n: no php.ini), sorted, odd names left out, then read
+    // from the cache. Another install's list goes; known-ini lists stay.
     const fs::path cache = data.path() / "php" / "8.5" / "built-in-ext-8.5.13.json";
+    test_util::write_file(data.path() / "php" / "8.5" / "built-in-ext-8.5.12.json", R"(["gd"])");
+    test_util::write_file(data.path() / "php" / "8.5" / "known-ini-8.5.13.json", R"(["memory_limit"])");
     std::string error;
     bool timed_out = false;
     const auto built_in = built_in_php_extensions(dir, cache, error, timed_out);
     REQUIRE_MESSAGE(built_in, error);
     CHECK(*built_in == std::vector<std::string>{"core", "date", "gd", "pdo_mysql"});
     CHECK(fs::is_regular_file(cache));
+    CHECK_FALSE(fs::exists(data.path() / "php" / "8.5" / "built-in-ext-8.5.12.json"));
+    CHECK(fs::exists(data.path() / "php" / "8.5" / "known-ini-8.5.13.json"));
     test_util::write_file(dir / "bin" / "php", "#!/bin/sh\nexit 1\n");
     CHECK(built_in_php_extensions(dir, cache, error, timed_out) == built_in);
 
@@ -606,6 +617,7 @@ TEST_CASE("Linux PHP (D38.3): built-in extensions, ext/*.so, root certificates")
     // php.ini: extension_dir, the .so ones by full path, built-in ones not named.
     PhpIniSettings settings;
     settings.extensions = {"bcmath", "redis", "xdebug"};
+    settings.series_ini = {{"openssl.cafile", "/my/ca.pem"}};
     const PhpIniResult ini = make_php_ini(dir, settings, data.path() / "errors.log");
     const std::string ext = (dir / "ext").generic_string();
     CHECK(at(ini.text, "extension_dir = \"" + ext + "\"") != std::string::npos);
@@ -617,8 +629,18 @@ TEST_CASE("Linux PHP (D38.3): built-in extensions, ext/*.so, root certificates")
     if (const auto ca = system_ca_bundle()) {
         CHECK(at(ini.text, "openssl.cafile = \"" + ca->generic_string() + "\"") != std::string::npos);
         CHECK(at(ini.text, "curl.cainfo = \"" + ca->generic_string() + "\"") != std::string::npos);
-        CHECK(at(ini.text, "openssl.cafile") < at(ini.text, "zend_extension"));  // before the user's values
+        // Before the user's values, so theirs wins.
+        CHECK(at(ini.text, "openssl.cafile = \"" + ca->generic_string()) < at(ini.text, "openssl.cafile = /my/ca.pem"));
     }
+
+    // Our build's floserver-build.json says what's built in: one turned on
+    // that's neither built in nor in ext/ is missing (the pool says so, as on
+    // Windows). PHP's own (json) never are. Without that file nothing is.
+    test_util::write_file(dir / "floserver-build.json", R"({"schema":1,"built_in_extensions":["bcmath","gd"]})");
+    settings.extensions = {"bcmath", "imagick", "json", "xdebug"};
+    CHECK(make_php_ini(dir, settings, data.path() / "errors.log").missing == std::vector<std::string>{"imagick"});
+    fs::remove(dir / "floserver-build.json");
+    CHECK(make_php_ini(dir, settings, data.path() / "errors.log").missing.empty());
 
     // The service: built-in ones always on, the .so ones to turn on.
     ProjectService service(data.path());

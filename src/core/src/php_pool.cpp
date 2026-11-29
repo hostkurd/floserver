@@ -30,6 +30,37 @@ std::string ini_path(const fs::path& p) {
     return "\"" + std::string(u.begin(), u.end()) + "\"";
 }
 
+#ifndef _WIN32
+// PHP's own extensions, in every build (the static builds' floserver-build.json
+// lists only the ones chosen). "lexbor" and "uri" are 8.5's.
+const std::vector<std::string>& php_core_extensions() {
+    static const std::vector<std::string> core = {"core",   "date", "hash",       "json",     "lexbor", "libxml",
+                                                  "pcre",   "random", "reflection", "spl", "standard", "uri"};
+    return core;
+}
+
+// The extensions our build says it has built in (floserver-build.json's
+// built_in_extensions) with PHP's own; nothing for another PHP.
+std::optional<std::vector<std::string>> built_in_from_build_file(const fs::path& php_dir) {
+    const auto text = read_small_file(php_dir / "floserver-build.json", std::size_t{1} << 20);
+    if (!text) {
+        return std::nullopt;
+    }
+    const nlohmann::json doc = nlohmann::json::parse(*text, nullptr, false);
+    const auto list = doc.is_object() ? doc.find("built_in_extensions") : doc.end();
+    if (list == doc.end() || !list->is_array()) {
+        return std::nullopt;
+    }
+    std::vector<std::string> out = php_core_extensions();
+    for (const nlohmann::json& e : *list) {
+        if (e.is_string()) {
+            out.push_back(e.get<std::string>());
+        }
+    }
+    return out;
+}
+#endif
+
 #ifdef _WIN32
 bool has_ext(const fs::path& php_dir, const std::string& name) {
     std::error_code ec;
@@ -78,11 +109,15 @@ std::vector<std::string> php_extensions_in(const fs::path& ext_dir) {
         std::transform(file.begin(), file.end(), file.begin(),
                        [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; });
         std::string name;
+#ifdef _WIN32
         if (file.size() > 8 && file.starts_with("php_") && file.ends_with(".dll")) {
             name = file.substr(4, file.size() - 8);
-        } else if (file.size() > 3 && file.ends_with(".so")) {
+        }
+#else
+        if (file.size() > 3 && file.ends_with(".so")) {
             name = file.substr(0, file.size() - 3);
         }
+#endif
         if (!name.empty() && is_php_extension_name(name)) {
             out.push_back(std::move(name));
         }
@@ -188,13 +223,19 @@ PhpIniResult make_php_ini(const fs::path& php_dir, const PhpIniSettings& setting
             << "curl.cainfo = " << ini_path(*ca) << "\n";
     }
     ini << "\n";
+    // What our build has built in, to tell a missing one (as on Windows).
+    const auto from_build = built_in_from_build_file(php_dir);
+    const bool known = from_build.has_value();
+    const std::vector<std::string> built_in = from_build.value_or(std::vector<std::string>{});
     for (const std::string& e : settings.extensions) {
         const fs::path so = php_dir / "ext" / path_from_utf8(e + ".so");
         std::error_code ec;
         if (fs::is_regular_file(so, ec)) {
             ini << (e == "xdebug" ? "zend_extension = " : "extension = ") << ini_path(so) << "\n";
+        } else if (known && std::find(built_in.begin(), built_in.end(), e) == built_in.end()) {
+            result.missing.push_back(e);  // neither built in nor in ext/
         }
-        // Else built in (always on) or missing: the caller knows which.
+        // Else built in (always on), or another PHP that can't say.
     }
     if (!settings.redis_extension.empty()) {
         ini << "extension = " << ini_path(settings.redis_extension) << "\n";
@@ -363,7 +404,10 @@ std::optional<std::vector<std::string>> built_in_php_extensions(const fs::path& 
     return std::nullopt;
 #else
     if (auto cached = names_from_json(read_small_file(cache_file, kMaxKnownIniBytes))) {
-        return cached;
+        std::erase_if(*cached, [](const std::string& n) { return !is_php_extension_name(n); });
+        if (!cached->empty()) {
+            return cached;
+        }
     }
     const auto program = php_cli_program(php_dir);
     if (!program) {
