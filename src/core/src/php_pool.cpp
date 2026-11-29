@@ -446,7 +446,8 @@ std::optional<std::vector<std::string>> built_in_php_extensions(const fs::path& 
     std::vector<fs::path> older;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = path_to_utf8(it->path().filename());
-        if (name.starts_with("built-in-ext-") && name.ends_with(".json") && it->path().filename() != cache_file.filename()) {
+        if (name.starts_with("built-in-ext-") && name.ends_with(".json") &&
+            it->path().filename() != cache_file.filename()) {
             older.push_back(it->path());
         }
     }
