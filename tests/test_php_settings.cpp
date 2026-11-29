@@ -573,9 +573,10 @@ fs::path fake_php(const fs::path& data, const std::string& version, const std::s
 
 TEST_CASE("Linux PHP (D38.3): built-in extensions, ext/*.so, root certificates") {
     const TempDir data;
-    // A php that lists what's built in, as `php -n -r ...` does.
+    // A php that lists what's built in, as `php -n -r ...` does, into its
+    // last argument (the output file; `for out` ends on the last one).
     const fs::path dir = fake_php(data.path(), "8.5.13",
-                                  "printf '%s' '[\"core\",\"date\",\"pdo_mysql\",\"gd\",\"zend opcache\",\"gd\"]' > \"$4\"\n");
+                                  "for out; do :; done\nprintf '%s' '[\"core\",\"date\",\"pdo_mysql\",\"gd\",\"zend opcache\",\"gd\"]' > \"$out\"\n");
     test_util::write_file(dir / "ext" / "xdebug.so", "");
     test_util::write_file(dir / "ext" / "redis.so", "");
     test_util::write_file(dir / "ext" / "pcov.so", "");
@@ -623,7 +624,7 @@ TEST_CASE("Linux PHP (D38.3): built-in extensions, ext/*.so, root certificates")
     ProjectService service(data.path());
     ServiceRefusal refusal;
     fs::remove(cache);
-    test_util::write_file(dir / "bin" / "php", "#!/bin/sh\nprintf '%s' '[\"core\",\"gd\",\"pdo_mysql\"]' > \"$4\"\n");
+    test_util::write_file(dir / "bin" / "php", "#!/bin/sh\nfor out; do :; done\nprintf '%s' '[\"core\",\"gd\",\"pdo_mysql\"]' > \"$out\"\n");
     auto got = service.php_get("8.5", refusal);
     REQUIRE(got);
     CHECK((*got)["extensions_fixed"] == false);
