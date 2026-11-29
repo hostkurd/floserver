@@ -667,25 +667,94 @@ jobs:
         run: |
           grep -E 'TEST CASE|ERROR|FATAL|values:|logged:|runtime error|Sanitizer|SUMMARY|AH[0-9]{5}|--- FloServer|Timeout|tests failed' test.log | head -60 |
             while IFS= read -r line; do echo "::error title=floserver_tests::${line}"; done
-      # D36.6: the libcurl transport against the live CDN. The signed list
-      # has no linux-x64 runtimes yet, so this installs Composer (platform
-      # "any"); the list's signature, size and SHA-256 checks run as on Windows.
-      - name: Fetch the runtime list and install Composer from the live CDN
+      # D38: Linux end to end from the live CDN, as a user gets it: the
+      # signed list (libcurl), our Linux nginx and PHP 8.2-8.5 (tar.gz), each
+      # PHP's built-ins, ext/*.so and root certificates (https from PHP),
+      # then a project served by nginx and php-cgi on the port FloServer
+      # picks by itself (8080 or the next free one: an ordinary user can't
+      # have 80/443, D38.5; the runner already uses some of them).
+      # HTTPS waits for trusting FloServer's certificate on Linux (D36 step 4).
+      - name: Linux end to end (Ubuntu 24.04) from the live CDN
         shell: bash
         env:
           FLOSERVER_DATA_DIR: ${{ runner.temp }}/floserver-data
           FLOSERVER_INSTANCE: ci
         run: |
           set -u
-          fail() { echo "::error title=live install::$1 :: $(echo "$2" | tr '\n' '|' | cut -c1-3000)"; exit 1; }
-          run() { local what="$1"; shift; local out; out=$("$@" 2>&1); local rc=$?; echo "$out"; [ $rc -eq 0 ] || fail "$what (exit $rc)" "$out"; }
+          fail() { echo "::error title=Linux end to end::$1 :: $(echo "$2" | tr '\n' '|' | cut -c1-3000)"; "$bin/flo" service stop >/dev/null 2>&1; exit 1; }
+          # The step runs under bash -e: a failing command inside $(...) would
+          # end it before fail() could say why, hence "&& rc=0 || rc=$?".
+          run() { local what="$1"; shift; local out rc; out=$("$@" 2>&1) && rc=0 || rc=$?; echo "$out"; [ $rc -eq 0 ] || fail "$what (exit $rc)" "$out"; }
+          # What the service, nginx and PHP say, for a failure annotation.
+          diagnostics() {
+            "$bin/flo" projects 2>&1
+            for f in "$FLOSERVER_DATA_DIR"/web/logs/*; do [ -f "$f" ] && echo " || $(basename "$f"): $(tail -n 5 "$f" | tr '\n' '/')"; done
+            echo " || processes: $(pgrep -a -f 'nginx|php-cgi' | tr '\n' ',')"
+          }
           bin=build/bin
+          # A floserverd from an earlier step isn't this one's.
+          before=$(pgrep -x floserverd | sort || true)
           run "flo runtimes --refresh" "$bin/flo" runtimes --refresh
           run "flo install composer" "$bin/flo" install composer
           phar=$(find "$FLOSERVER_DATA_DIR/runtimes/composer" -name composer.phar | head -1)
           [ -n "$phar" ] || fail "composer.phar missing" "$(find "$FLOSERVER_DATA_DIR/runtimes" | head -40)"
           run "flo uninstall composer" "$bin/flo" uninstall composer "$(basename "$(dirname "$phar")")"
-          "$bin/flo" service stop || true
+
+          run "flo install nginx" "$bin/flo" install nginx
+          nginx_dir=$(find "$FLOSERVER_DATA_DIR/runtimes/nginx" -mindepth 1 -maxdepth 1 -type d | head -1)
+          run "installed nginx -V" "$nginx_dir/nginx" -V
+          for series in 8.5 8.4 8.3 8.2; do
+            run "flo install php $series" "$bin/flo" install php "$series"
+          done
+          # Each PHP as FloServer writes its php.ini (D38.3).
+          dirs=$(find "$FLOSERVER_DATA_DIR/runtimes/php" -mindepth 1 -maxdepth 1 -type d | sort || true)
+          [ "$(echo "$dirs" | wc -l)" -eq 4 ] || fail "four PHP installs" "$dirs"
+          for dir in $dirs; do
+            out=$(FLOSERVER_TEST_PHP_DIR="$dir" FLOSERVER_TEST_HTTPS=1 build/tests/floserver_tests -tc="a real PHP build*" 2>&1) && rc=0 || rc=$?
+            echo "$out" | tail -n 3
+            [ $rc -eq 0 ] && grep -Eq 'test cases: *1 \| *1 passed \| *0 failed' <<<"$out" || fail "PHP in $dir (exit $rc)" "$out"
+          done
+
+          site="$RUNNER_TEMP/e2e-shop"
+          mkdir -p "$site/public"
+          echo '<?php echo "shop ", PHP_VERSION, " ", $_SERVER["REQUEST_URI"], " ", extension_loaded("pdo_mysql") ? "pdo_mysql" : "-", " ", extension_loaded("xdebug") ? "xdebug" : "no-xdebug";' > "$site/public/index.php"
+          echo '{ "php": "8.5", "root": "public" }' > "$site/floserver.json"
+          run "flo add" "$bin/flo" add "$site"
+          run "flo start e2e-shop" "$bin/flo" start e2e-shop
+          # The address FloServer gives the project: port 8080 or above.
+          address=$("$bin/flo" projects 2>&1 | grep -o 'http://e2e-shop\.localhost:[0-9]*' | head -1 || true)
+          port=${address##*:}
+          [ -n "$address" ] && [ "$port" -ge 8080 ] || fail "the project's address ('$address')" "$(diagnostics)"
+          get() { curl -sS --max-time 30 --resolve "e2e-shop.localhost:$port:127.0.0.1" "$address$1" 2>&1 || true; }
+          body=$(get "/cart?x=1")
+          case "$body" in "shop 8.5."*" /cart?x=1 pdo_mysql no-xdebug") ;; *) fail "first request on $port (got '$body')" "$(diagnostics)" ;; esac
+          # An ext/*.so turned on for the series: the pool starts again with it
+          # (no short idle time here, so it's the change that restarts it).
+          run "flo php 8.5 ext xdebug on" "$bin/flo" php 8.5 ext xdebug on
+          body=""
+          for i in $(seq 1 20); do
+            body=$(get "/again")
+            case "$body" in *" xdebug") break ;; esac
+            sleep 1
+          done
+          case "$body" in "shop 8.5."*" /again pdo_mysql xdebug") ;; *) fail "xdebug turned on (got '$body')" "$(diagnostics)" ;; esac
+          run "flo php 8.5 ext xdebug default" "$bin/flo" php 8.5 ext xdebug default
+          for i in $(seq 1 20); do
+            body=$(get "/off")
+            case "$body" in *" no-xdebug") break ;; esac
+            sleep 1
+          done
+          case "$body" in "shop 8.5."*" /off pdo_mysql no-xdebug") ;; *) fail "xdebug back off (got '$body')" "$(diagnostics)" ;; esac
+          # Stopping waits for the service; then nothing of it is left: no
+          # floserverd, nothing from the data folder, the port free.
+          run "flo service stop" "$bin/flo" service stop
+          sleep 1
+          now=$(pgrep -x floserverd | sort || true)
+          left=$(comm -13 <(echo "$before") <(echo "$now"))
+          left="$left$(pgrep -a -f "$FLOSERVER_DATA_DIR" || true)"
+          [ -z "$left" ] || fail "processes left after the service stopped" "$left"
+          listening=$(ss -ltnH "sport = :$port" 2>&1 || true)
+          [ -z "$listening" ] || fail "port $port still open after the service stopped" "$listening"
 
   clang-tidy:
     name: clang-tidy
