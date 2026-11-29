@@ -671,7 +671,8 @@ jobs:
       # signed list (libcurl), our Linux nginx and PHP 8.2-8.5 (tar.gz), each
       # PHP's built-ins, ext/*.so and root certificates (https from PHP),
       # then a project served by nginx and php-cgi on the port FloServer
-      # picks by itself (8080: an ordinary user can't have 80/443, D38.5).
+      # picks by itself (8080 or the next free one: an ordinary user can't
+      # have 80/443, D38.5; the runner already uses some of them).
       # HTTPS waits for trusting FloServer's certificate on Linux (D36 step 4).
       - name: Linux end to end (Ubuntu 24.04) from the live CDN
         shell: bash
@@ -715,20 +716,25 @@ jobs:
           echo '{ "php": "8.5", "root": "public" }' > "$site/floserver.json"
           run "flo add" "$bin/flo" add "$site"
           run "flo start e2e-shop" "$bin/flo" start e2e-shop
-          get() { curl -sS --max-time 30 --resolve e2e-shop.localhost:8080:127.0.0.1 "$1" 2>&1; }
-          body=$(get "http://e2e-shop.localhost:8080/cart?x=1")
-          case "$body" in "shop 8.5."*" /cart?x=1 pdo_mysql no-xdebug") ;; *) fail "first request on 8080 (got '$body')" "$(diagnostics)" ;; esac
+          # The address FloServer gives the project: port 8080 or above.
+          address=$("$bin/flo" projects | grep -o 'http://e2e-shop\.localhost:[0-9]*' | head -1)
+          port=${address##*:}
+          [ -n "$address" ] && [ "$port" -ge 8080 ] || fail "the project's address ('$address')" "$(diagnostics)"
+          get() { curl -sS --max-time 30 --resolve "e2e-shop.localhost:$port:127.0.0.1" "$address$1" 2>&1 || true; }
+          body=$(get "/cart?x=1")
+          case "$body" in "shop 8.5."*" /cart?x=1 pdo_mysql no-xdebug") ;; *) fail "first request on $port (got '$body')" "$(diagnostics)" ;; esac
           # An ext/*.so turned on for the series: the pool starts again with it.
           run "flo php 8.5 ext xdebug on" "$bin/flo" php 8.5 ext xdebug on
           body=""
           for i in $(seq 1 20); do
-            body=$(get "http://e2e-shop.localhost:8080/again")
+            body=$(get "/again")
             case "$body" in *" xdebug") break ;; esac
             sleep 1
           done
           case "$body" in "shop 8.5."*" /again pdo_mysql xdebug") ;; *) fail "xdebug turned on (got '$body')" "$(diagnostics)" ;; esac
           run "flo php 8.5 ext xdebug default" "$bin/flo" php 8.5 ext xdebug default
           "$bin/flo" service stop || true
+          sleep 1
           left=$(pgrep -f "$FLOSERVER_DATA_DIR" || true)
           [ -z "$left" ] || fail "processes left after the service stopped" "$(pgrep -a -f "$FLOSERVER_DATA_DIR")"
 
