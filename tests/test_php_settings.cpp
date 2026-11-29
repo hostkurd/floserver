@@ -704,6 +704,12 @@ TEST_CASE("a real PHP build (FLOSERVER_TEST_PHP_DIR): built-ins, ext/*.so, certi
     }
     CHECK(available_php_extensions(dir) == std::vector<std::string>{"pcov", "redis", "xdebug"});
 
+    // The build's floserver-build.json and PHP's own list agree: every
+    // built-in one turned on is never "missing" for the pool.
+    PhpIniSettings everything;
+    everything.extensions = *built_in;
+    CHECK(make_php_ini(dir, everything, tmp.path() / "errors.log").missing == std::vector<std::string>{});
+
     PhpIniSettings settings;
     settings.extensions = {"pcov", "redis", "xdebug"};
     const PhpIniResult made = make_php_ini(dir, settings, tmp.path() / "errors.log");

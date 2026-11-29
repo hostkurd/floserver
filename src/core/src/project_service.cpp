@@ -1044,7 +1044,9 @@ std::optional<json> ProjectService::php_get(const std::string& series_text, Serv
         }
         out["extensions"] = std::move(items);
     } else {
-        const auto is_base = [&base](const std::string& e) { return std::find(base.begin(), base.end(), e) != base.end(); };
+        const auto is_base = [&base](const std::string& e) {
+            return std::find(base.begin(), base.end(), e) != base.end();
+        };
         const auto on = [&](const std::string& e) {
             const auto it = settings.extensions.find(e);
             return it != settings.extensions.end() ? it->second : is_base(e);
