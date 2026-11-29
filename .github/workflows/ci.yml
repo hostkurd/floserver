@@ -692,6 +692,8 @@ jobs:
             echo " || processes: $(pgrep -a -f 'nginx|php-cgi' | tr '\n' ',')"
           }
           bin=build/bin
+          # A floserverd from an earlier step isn't this one's.
+          before=$(pgrep -x floserverd | sort || true)
           run "flo runtimes --refresh" "$bin/flo" runtimes --refresh
           run "flo install composer" "$bin/flo" install composer
           phar=$(find "$FLOSERVER_DATA_DIR/runtimes/composer" -name composer.phar | head -1)
@@ -705,12 +707,12 @@ jobs:
             run "flo install php $series" "$bin/flo" install php "$series"
           done
           # Each PHP as FloServer writes its php.ini (D38.3).
-          dirs=$(find "$FLOSERVER_DATA_DIR/runtimes/php" -mindepth 1 -maxdepth 1 -type d | sort)
+          dirs=$(find "$FLOSERVER_DATA_DIR/runtimes/php" -mindepth 1 -maxdepth 1 -type d | sort || true)
           [ "$(echo "$dirs" | wc -l)" -eq 4 ] || fail "four PHP installs" "$dirs"
           for dir in $dirs; do
             out=$(FLOSERVER_TEST_PHP_DIR="$dir" FLOSERVER_TEST_HTTPS=1 build/tests/floserver_tests -tc="a real PHP build*" 2>&1) && rc=0 || rc=$?
             echo "$out" | tail -n 3
-            [ $rc -eq 0 ] && echo "$out" | grep -Eq 'test cases: *1 \| *1 passed \| *0 failed' || fail "PHP in $dir (exit $rc)" "$out"
+            [ $rc -eq 0 ] && grep -Eq 'test cases: *1 \| *1 passed \| *0 failed' <<<"$out" || fail "PHP in $dir (exit $rc)" "$out"
           done
 
           site="$RUNNER_TEMP/e2e-shop"
@@ -747,7 +749,9 @@ jobs:
           # floserverd, nothing from the data folder, the port free.
           run "flo service stop" "$bin/flo" service stop
           sleep 1
-          left=$(pgrep -a -f "floserverd|$FLOSERVER_DATA_DIR" || true)
+          now=$(pgrep -x floserverd | sort || true)
+          left=$(comm -13 <(echo "$before") <(echo "$now"))
+          left="$left$(pgrep -a -f "$FLOSERVER_DATA_DIR" || true)"
           [ -z "$left" ] || fail "processes left after the service stopped" "$left"
           listening=$(ss -ltnH "sport = :$port" 2>&1 || true)
           [ -z "$listening" ] || fail "port $port still open after the service stopped" "$listening"
