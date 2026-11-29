@@ -30,6 +30,37 @@ std::string ini_path(const fs::path& p) {
     return "\"" + std::string(u.begin(), u.end()) + "\"";
 }
 
+#ifndef _WIN32
+// PHP's own extensions, in every build (the static builds' floserver-build.json
+// lists only the ones chosen). "lexbor" and "uri" are 8.5's.
+const std::vector<std::string>& php_core_extensions() {
+    static const std::vector<std::string> core = {"core",   "date", "hash",       "json",     "lexbor", "libxml",
+                                                  "pcre",   "random", "reflection", "spl", "standard", "uri"};
+    return core;
+}
+
+// The extensions our build says it has built in (floserver-build.json's
+// built_in_extensions) with PHP's own; nothing for another PHP.
+std::optional<std::vector<std::string>> built_in_from_build_file(const fs::path& php_dir) {
+    const auto text = read_small_file(php_dir / "floserver-build.json", std::size_t{1} << 20);
+    if (!text) {
+        return std::nullopt;
+    }
+    const nlohmann::json doc = nlohmann::json::parse(*text, nullptr, false);
+    const auto list = doc.is_object() ? doc.find("built_in_extensions") : doc.end();
+    if (list == doc.end() || !list->is_array()) {
+        return std::nullopt;
+    }
+    std::vector<std::string> out = php_core_extensions();
+    for (const nlohmann::json& e : *list) {
+        if (e.is_string()) {
+            out.push_back(e.get<std::string>());
+        }
+    }
+    return out;
+}
+#endif
+
 #ifdef _WIN32
 bool has_ext(const fs::path& php_dir, const std::string& name) {
     std::error_code ec;
@@ -77,11 +108,18 @@ std::vector<std::string> php_extensions_in(const fs::path& ext_dir) {
         std::string file = path_to_utf8(it->path().filename());
         std::transform(file.begin(), file.end(), file.begin(),
                        [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; });
+        std::string name;
+#ifdef _WIN32
         if (file.size() > 8 && file.starts_with("php_") && file.ends_with(".dll")) {
-            std::string name = file.substr(4, file.size() - 8);
-            if (is_php_extension_name(name)) {
-                out.push_back(std::move(name));
-            }
+            name = file.substr(4, file.size() - 8);
+        }
+#else
+        if (file.size() > 3 && file.ends_with(".so")) {
+            name = file.substr(0, file.size() - 3);
+        }
+#endif
+        if (!name.empty() && is_php_extension_name(name)) {
+            out.push_back(std::move(name));
         }
     }
     std::sort(out.begin(), out.end());
@@ -92,7 +130,38 @@ std::optional<std::vector<std::string>> available_php_extensions(const fs::path&
 #ifdef _WIN32
     return php_extensions_in(php_dir / "ext");
 #else
-    (void)php_dir;
+    // Our builds (D38.3): what isn't built in comes as ext/*.so. A PHP
+    // without that folder can turn nothing on.
+    std::error_code ec;
+    if (!fs::is_directory(php_dir / "ext", ec)) {
+        return std::vector<std::string>{};
+    }
+    return php_extensions_in(php_dir / "ext");
+#endif
+}
+
+const std::vector<fs::path>& default_ca_bundles() {
+    static const std::vector<fs::path> paths = {
+        "/etc/ssl/certs/ca-certificates.crt",                 // Debian, Ubuntu, Arch (also its link), Alpine
+        "/etc/pki/tls/certs/ca-bundle.crt",                   // Fedora, RHEL, CentOS
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",  // Fedora, RHEL (the source of the above)
+        "/etc/ssl/ca-bundle.pem",                             // openSUSE
+        "/etc/ssl/cert.pem",                                  // Arch, macOS, Alpine
+    };
+    return paths;
+}
+
+std::optional<fs::path> system_ca_bundle(const std::vector<fs::path>& candidates) {
+#ifdef _WIN32
+    (void)candidates;
+    return std::nullopt;
+#else
+    for (const fs::path& p : candidates) {
+        std::error_code ec;
+        if (fs::is_regular_file(p, ec) && fs::file_size(p, ec) > 0 && !ec) {
+            return p;
+        }
+    }
     return std::nullopt;
 #endif
 }
@@ -139,9 +208,38 @@ PhpIniResult make_php_ini(const fs::path& php_dir, const PhpIniSettings& setting
         ini << "extension = " << ini_path(settings.redis_extension) << "\n";
     }
 #else
-    // Extensions come with the build here (the system's packages, or the
-    // static builds of D5), so none are named.
-    (void)php_dir;
+    // D38.3: our builds have the base extensions built in; the others are
+    // ext/*.so, loaded by full path (no extension_dir lookup to go wrong).
+    // Only for an install with its own ext/ (ours): another PHP keeps the
+    // extension_dir it was built with.
+    std::error_code ext_ec;
+    if (fs::is_directory(php_dir / "ext", ext_ec)) {
+        ini << "extension_dir = " << ini_path(php_dir / "ext") << "\n";
+    }
+    // Our static PHP doesn't know where this computer keeps its root
+    // certificates: without these, https:// from PHP fails.
+    if (const auto ca = system_ca_bundle()) {
+        ini << "openssl.cafile = " << ini_path(*ca) << "\n"
+            << "curl.cainfo = " << ini_path(*ca) << "\n";
+    }
+    ini << "\n";
+    // What our build has built in, to tell a missing one (as on Windows).
+    const auto from_build = built_in_from_build_file(php_dir);
+    const bool known = from_build.has_value();
+    const std::vector<std::string> built_in = from_build.value_or(std::vector<std::string>{});
+    for (const std::string& e : settings.extensions) {
+        const fs::path so = php_dir / "ext" / path_from_utf8(e + ".so");
+        std::error_code ec;
+        if (fs::is_regular_file(so, ec)) {
+            ini << (e == "xdebug" ? "zend_extension = " : "extension = ") << ini_path(so) << "\n";
+        } else if (known && std::find(built_in.begin(), built_in.end(), e) == built_in.end()) {
+            result.missing.push_back(e);  // neither built in nor in ext/
+        }
+        // Else built in (always on), or another PHP that can't say.
+    }
+    if (!settings.redis_extension.empty()) {
+        ini << "extension = " << ini_path(settings.redis_extension) << "\n";
+    }
 #endif
     // Later values win in php.ini: Mailpit's, the series', its custom.ini, the project's.
     const std::string series = settings.series.empty() ? std::string("this PHP") : "PHP " + settings.series;
@@ -292,6 +390,74 @@ std::optional<std::vector<std::string>> known_php_ini_names(const fs::path& php_
     std::string ignored;
     (void)write_file_atomically(cache_file, nlohmann::json(*names).dump(), ignored);
     return names;
+}
+
+std::optional<std::vector<std::string>> built_in_php_extensions(const fs::path& php_dir, const fs::path& cache_file,
+                                                                std::string& error, bool& timed_out,
+                                                                std::chrono::milliseconds limit) {
+    timed_out = false;
+#ifdef _WIN32
+    (void)php_dir;
+    (void)cache_file;
+    (void)limit;
+    error = "Windows builds load their extensions from ext";
+    return std::nullopt;
+#else
+    if (auto cached = names_from_json(read_small_file(cache_file, kMaxKnownIniBytes))) {
+        std::erase_if(*cached, [](const std::string& n) { return !is_php_extension_name(n); });
+        if (!cached->empty()) {
+            return cached;
+        }
+    }
+    const auto program = php_cli_program(php_dir);
+    if (!program) {
+        error = "this PHP has no php program";
+        return std::nullopt;
+    }
+    const fs::path folder = cache_file.parent_path();
+    std::error_code ec;
+    fs::create_directories(folder, ec);
+    static std::atomic<std::uint64_t> runs{0};
+    const fs::path out = folder / path_from_utf8(path_to_utf8(cache_file.stem()) + "." + std::to_string(current_pid()) +
+                                                 "-" + std::to_string(runs.fetch_add(1)) + ".out");
+    // -n: no php.ini at all, so only what's built in is loaded.
+    const std::vector<std::string> args = {
+        "-n", "-r", "file_put_contents($argv[1], json_encode(array_map('strtolower', get_loaded_extensions())));",
+        path_to_utf8(out)};
+    (void)run_and_wait(*program, args, limit, error, &timed_out);
+    auto raw = names_from_json(read_small_file(out, kMaxKnownIniBytes));
+    std::error_code ignored;
+    fs::remove(out, ignored);
+    if (!raw) {
+        if (error.empty()) {
+            error = "php didn't list its extensions";
+        }
+        return std::nullopt;
+    }
+    std::vector<std::string> names;
+    for (std::string& n : *raw) {
+        if (is_php_extension_name(n)) {
+            names.push_back(std::move(n));
+        }
+    }
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    // Kept for next time; another install's list in this folder goes.
+    std::vector<fs::path> older;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = path_to_utf8(it->path().filename());
+        if (name.starts_with("built-in-ext-") && name.ends_with(".json") &&
+            it->path().filename() != cache_file.filename()) {
+            older.push_back(it->path());
+        }
+    }
+    for (const fs::path& p : older) {
+        fs::remove(p, ec);
+    }
+    std::string not_kept;
+    (void)write_file_atomically(cache_file, nlohmann::json(names).dump(), not_kept);
+    return names;
+#endif
 }
 
 PhpPoolRunner::PhpPoolRunner(PhpPool pool, std::vector<std::unique_ptr<LoopbackListener>> listeners, fs::path ini,

@@ -30,12 +30,31 @@ namespace floserver::core {
 // The php-cgi program in a PHP install, or nothing when it has none.
 [[nodiscard]] std::optional<std::filesystem::path> php_cgi_program(const std::filesystem::path& php_dir);
 
-// The extensions in an ext folder: "gd" for php_gd.dll, sorted.
+// The extensions in an ext folder: "gd" for php_gd.dll (Windows) or for
+// gd.so (our Linux and macOS builds, D38.3), sorted.
 [[nodiscard]] std::vector<std::string> php_extensions_in(const std::filesystem::path& ext_dir);
 
-// The extensions a PHP install can turn on: on Windows, its ext/php_*.dll.
-// Nothing elsewhere: there they come with the build and can't be changed.
+// The extensions a PHP install can turn on: its ext/php_*.dll on Windows,
+// its ext/*.so elsewhere (xdebug, redis and pcov in our builds; the rest is
+// built in, see built_in_php_extensions).
 [[nodiscard]] std::optional<std::vector<std::string>> available_php_extensions(const std::filesystem::path& php_dir);
+
+// D38.3: the extensions built into a PHP (our Linux and macOS builds), as
+// its CLI lists them with no php.ini (get_loaded_extensions(), lower case,
+// sorted). They're always on. Read from `cache_file` (a JSON array) when
+// it's there, else asked and kept there. Nothing on Windows (its builds load
+// extensions from ext/) or, with `error`, when the CLI can't run.
+[[nodiscard]] std::optional<std::vector<std::string>> built_in_php_extensions(
+    const std::filesystem::path& php_dir, const std::filesystem::path& cache_file, std::string& error, bool& timed_out,
+    std::chrono::milliseconds limit = std::chrono::seconds{10});
+
+// D38.3: this computer's root certificates as one file, for PHP's
+// openssl.cafile and curl.cainfo: the first of `candidates` that is a file
+// (Debian and Ubuntu's, Fedora's, openSUSE's, Arch's ... by default).
+// Nothing on Windows, or when there's none.
+[[nodiscard]] const std::vector<std::filesystem::path>& default_ca_bundles();
+[[nodiscard]] std::optional<std::filesystem::path> system_ca_bundle(
+    const std::vector<std::filesystem::path>& candidates = default_ca_bundles());
 
 struct PhpIniResult {
     std::string text;
@@ -46,8 +65,12 @@ struct PhpIniResult {
 // series' values, its custom.ini and the project's values, so later ones
 // win. On Windows an extension is php_<name>.dll in ext/; one turned on
 // that's missing is reported, a missing base one is skipped. Elsewhere
-// extensions come with the build and aren't named. Reads no files beyond
-// checking ext/ on Windows: the caller reads custom.ini.
+// (D38.3) the base ones are built in and not named; one turned on is
+// loaded from ext/<name>.so by full path when it's there (else it's built
+// in, or missing: the caller, which knows the built-ins, says which), and
+// openssl.cafile and curl.cainfo name this computer's root certificates.
+// Reads no files beyond checking ext/ and the certificates: the caller
+// reads custom.ini.
 [[nodiscard]] PhpIniResult make_php_ini(const std::filesystem::path& php_dir, const PhpIniSettings& settings,
                                         const std::filesystem::path& error_log);
 
