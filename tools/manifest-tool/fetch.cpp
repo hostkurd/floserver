@@ -267,7 +267,7 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
     };
     const auto simple = [&](const std::string& base, const std::string& file) { add(base + file, file); };
     std::string error;
-    if (const ListKey key = split_list_key(row.runtime); official_off_windows(key.runtime)) {
+    if (const ListKey key = split_list_key(row.runtime); key.runtime == "valkey") {
         // D39: the Valkey project's own Ubuntu 22.04 x86_64 archive (Q2),
         // checked against its .sha256 when published.
         plan.title = runtime_title(key.runtime, v, "") + " (Linux)";
@@ -582,8 +582,10 @@ ListChange add_to_list(std::vector<PublishFile> files, const std::vector<std::st
             // The same runtime, series, variant and platform (Linux's PHP
             // 8.5 stays when only Windows' moves on), older; or our older
             // build of the same version.
+            // D39: Valkey's new series replaces its older one too.
             const bool same_kind = o.listable && ov && o.runtime == n.runtime && o.variant == n.variant &&
-                                   o.platform == n.platform && update_series(o.runtime, o.version) == series;
+                                   o.platform == n.platform &&
+                                   (one_series_at_a_time(n.runtime) || update_series(o.runtime, o.version) == series);
             const auto o_build = our_build(o);
             const bool older_build = n_build && o_build && *ov == *nv && o_build->build < n_build->build;
             const bool older = same_kind && (*ov < *nv || older_build);

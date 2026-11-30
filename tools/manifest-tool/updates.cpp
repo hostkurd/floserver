@@ -135,6 +135,8 @@ bool listed_on(std::string_view runtime, std::string_view platform) {
     return platform == "linux-x64" && (runtime == "php" || runtime == "nginx");
 }
 
+bool one_series_at_a_time(std::string_view runtime) { return runtime == "valkey"; }
+
 bool official_off_windows(std::string_view runtime) {
     return std::any_of(kOffWindowsOnly.begin(), kOffWindowsOnly.end(),
                        [runtime](const OffWindowsRuntime& r) { return r.runtime == runtime; });
@@ -547,7 +549,8 @@ bool update_series_wanted(std::string_view key, std::string_view series,
         return at_least("3.12");
     }
     if (runtime == "valkey") {
-        // D39 (Q3): 9.2 first, one series at a time: then only a newer one.
+        // D39 (Q3): 9.2 or later, then only a series newer than the listed
+        // one (compare_updates offers just the newest of them).
         return at_least("9.2") && std::all_of(listed_series.begin(), listed_series.end(), [&series](const std::string& l) {
                    return newer(series, l);
                });
@@ -661,6 +664,21 @@ std::vector<UpdateRow> compare_updates(const std::map<std::string, std::vector<s
             }
         }
     }
+    // D39 (Q3): a runtime listed one series at a time is offered only its
+    // newest new series (Valkey 9.3 and 10.0 out: 10.0 alone).
+    std::map<std::string, std::string> newest_new;
+    for (const UpdateRow& r : out) {
+        if (r.kind == UpdateKind::NewSeries && one_series_at_a_time(split_list_key(r.runtime).runtime)) {
+            std::string& n = newest_new[r.runtime];
+            if (n.empty() || newer(r.series, n)) {
+                n = r.series;
+            }
+        }
+    }
+    std::erase_if(out, [&](const UpdateRow& r) {
+        const auto n = newest_new.find(r.runtime);
+        return r.kind == UpdateKind::NewSeries && n != newest_new.end() && r.series != n->second;
+    });
     std::stable_sort(out.begin(), out.end(), [](const UpdateRow& a, const UpdateRow& b) {
         if (order_of(a.runtime) != order_of(b.runtime)) {
             return order_of(a.runtime) < order_of(b.runtime);

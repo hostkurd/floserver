@@ -293,10 +293,13 @@ Classified classify(const std::string& path) {
         if (source || other_build) {
             c.note = true;
             c.parts.source = source_name && !other_build;
-            // A tarball the catalog names as another build (Valkey's arm64
-            // one) is said as such, not as a source archive.
-            c.message = join({path, other_build ? ": another build of this release, not listed"
-                                                : ": source archive, not listed"});
+            // A tarball the catalog names as another build (Valkey's noble
+            // and arm64 ones) is said as such; one that is neither that nor
+            // "<name>-<v>.tar.gz" is a mistyped name or version folder.
+            c.message = join({path, source_name   ? ": source archive, not listed"
+                                    : other_build ? ": another build of this release, not listed"
+                                                  : join({": not listed: the file name doesn't match a ", name, " ",
+                                                          version, " download; check the name and the version folder"})});
         } else {
             c.message = join({path, ": the file name doesn't match a ", name, " ", version,
                               " download; check the name and the version folder"});

@@ -56,8 +56,15 @@ TEST_CASE("publisher valkey: its CDN name, platform and licence") {
         CHECK_FALSE(o.listable);
         CHECK(o.problem.find("another build of this release, not listed") != std::string::npos);
     }
-    CHECK_FALSE(describe_cdn_path("valkey/9.2.0/valkey-9.2.1-jammy-x86_64.tar.gz").listable);
-    CHECK_FALSE(describe_cdn_path("valkey/9.2.1/valkey-9.2.1-focal-x86_64.tar.gz").listable);
+    // A mistyped version folder or name is said as such, never as a source archive.
+    for (const char* typo : {"valkey/9.2.0/valkey-9.2.1-jammy-x86_64.tar.gz", "valkey/9.2.1/valkey-9.2.1-focal-x86_64.tar.gz"}) {
+        INFO(typo);
+        const CdnPath o = describe_cdn_path(typo);
+        CHECK_FALSE(o.listable);
+        CHECK_FALSE(o.source);
+        CHECK(o.problem.find("doesn't match a valkey") != std::string::npos);
+    }
+    CHECK(describe_cdn_path("valkey/9.2.1/valkey-9.2.1.tar.gz").problem.find("source archive") != std::string::npos);
     CHECK_FALSE(describe_cdn_path("valkey/9.2.1/valkey-9.2.1-jammy-x86_64.zip").listable);
 }
 
@@ -152,6 +159,17 @@ TEST_CASE("publisher valkey: 9.2 first, then patches and only newer series") {
         CHECK(by.at("9.2").kind == UpdateKind::UpToDate);
         CHECK(by.at("9.3").kind == UpdateKind::NewSeries);
     }
+    SUBCASE("one series at a time: of 9.3 and 10.0, only 10.0 is offered") {
+        found["valkey@linux-x64"].versions.push_back({"9.3", "9.3.0"});
+        found["valkey@linux-x64"].versions.push_back({"10.0", "10.0.1"});
+        const auto listed_92 = rows_for({"9.2.1"});
+        REQUIRE(listed_92.size() == 2);
+        CHECK(listed_92.at("10.0").kind == UpdateKind::NewSeries);
+        CHECK_FALSE(listed_92.contains("9.3"));
+        const auto none = rows_for({});
+        REQUIRE(none.size() == 1);
+        CHECK(none.at("10.0").kind == UpdateKind::NewSeries);
+    }
 }
 
 TEST_CASE("publisher valkey: fetched from download.valkey.io and checked against its .sha256") {
@@ -206,4 +224,14 @@ TEST_CASE("publisher valkey: added to the list beside Windows' Garnet, never an 
     REQUIRE(c.files.size() == 1);
     CHECK(c.files[0].path == "valkey/9.2.2/valkey-9.2.2-jammy-x86_64.tar.gz");
     CHECK(c.left_out == std::vector<std::string>{std::string(kPath)});
+    // A new series replaces the older one too: one series at a time (D39).
+    PublishFile listed_922 = c.files[0];
+    listed_922.published = true;
+    const ListChange next = add_to_list({listed_922}, {"valkey/9.3.0/valkey-9.3.0-jammy-x86_64.tar.gz"});
+    CHECK(next.problems.empty());
+    REQUIRE(next.files.size() == 1);
+    CHECK(next.files[0].path == "valkey/9.3.0/valkey-9.3.0-jammy-x86_64.tar.gz");
+    CHECK(next.left_out == std::vector<std::string>{"valkey/9.2.2/valkey-9.2.2-jammy-x86_64.tar.gz"});
+    // PHP's series still stay side by side.
+    CHECK_FALSE(one_series_at_a_time("php"));
 }

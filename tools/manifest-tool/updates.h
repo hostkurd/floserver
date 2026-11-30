@@ -121,6 +121,9 @@ inline constexpr std::array<OffWindowsRuntime, 1> kOffWindowsOnly = {{{"valkey",
 // Whether `runtime`'s files on other platforms come from its own project
 // (Valkey) rather than FloServer's runtimes repository (PHP, nginx).
 [[nodiscard]] bool official_off_windows(std::string_view runtime);
+// D39 (Q3): a runtime the list carries in one series at a time (Valkey): only
+// its newest new series is offered, and adding it takes the older one out.
+[[nodiscard]] bool one_series_at_a_time(std::string_view runtime);
 // key -> versions for the list's CDN paths (<runtime>/<version>/<file>). A
 // runtime listed for Windows that FloServer also offers on another platform
 // gets that key too, empty until its first version, so it shows as a new

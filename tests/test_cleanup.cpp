@@ -435,10 +435,13 @@ TEST_CASE("cleanup: one row per version, named by its platforms (D37.8)") {
     CleanupInput in;
     in.now = at("2026-11-28T12:00:00Z");
     in.live_sequence = 12;
-    in.live_paths = {kLin8513, kMaria14, kNginx8, kNginx8Lin, "apache/2.4.70/httpd-2.4.70-260101-Win64-VS18.zip"};
+    constexpr const char* kValkey1 = "valkey/9.2.1/valkey-9.2.1-jammy-x86_64.tar.gz";
+    constexpr const char* kValkey2 = "valkey/9.2.2/valkey-9.2.2-jammy-x86_64.tar.gz";
+    in.live_paths = {kLin8513, kMaria14, kNginx8, kNginx8Lin, "apache/2.4.70/httpd-2.4.70-260101-Win64-VS18.zip",
+                     "garnet/1.0.90/win-x64-based-readytorun.zip", kValkey2};
     in.next_paths = in.live_paths;
     for (const char* k : {kWin8512, kLin8512, kLin8512b, kWin8513, kLin8513, kMaria13, kMaria13Src, kMaria14, kMaria14Src,
-                          kNginx7, kNginx8, kNginx8Lin, "apache/2.4.69/httpd-2.4.69-261002-Win64-VS18.zip",
+                          kNginx7, kNginx8, kNginx8Lin, kValkey1, kValkey2, "apache/2.4.69/httpd-2.4.69-261002-Win64-VS18.zip",
                           "apache/2.4.70/httpd-2.4.70-260101-Win64-VS18.zip", "composer/2.11.2/composer.phar",
                           "app/0.9.0/FloServer-0.9.0-x64.msi", "manifest.json"}) {
         in.objects.push_back(obj(k, 100));
@@ -453,6 +456,7 @@ TEST_CASE("cleanup: one row per version, named by its platforms (D37.8)") {
         file_row(kMaria14Src, CleanupKind::Kept, "MariaDB 11.4.14 source", true, 100, "kept: a MariaDB 11.4.14 binary stays"),
         file_row(kNginx7, CleanupKind::Wait, "nginx 1.30.7", false, 100, "wait: left less than 7 days ago"),
         file_row("apache/2.4.69/httpd-2.4.69-261002-Win64-VS18.zip", CleanupKind::Ready, "Apache 2.4.69"),
+        file_row(kValkey1, CleanupKind::Ready, "Valkey 9.2.1 (Linux)"),
         file_row("composer/2.11.2/composer.phar", CleanupKind::Unknown, "Composer 2.11.2", false, 100,
                  "in no list saved on this PC"),
         file_row("app/0.9.0/FloServer-0.9.0-x64.msi", CleanupKind::Ready, "FloServer 0.9.0"),
@@ -501,6 +505,11 @@ TEST_CASE("cleanup: one row per version, named by its platforms (D37.8)") {
     CHECK(nginx.kind == CleanupKind::Wait);  // the same 7-day rule (Q7)
     // Apache is listed for Windows only: never an orphan.
     CHECK_FALSE(by.at("Apache 2.4.69 (Windows)").orphan);
+    // D39: Valkey is listed for Linux only (Windows has Garnet): never an orphan.
+    const CleanupVersion& valkey = by.at("Valkey 9.2.1 (Linux)");
+    CHECK_FALSE(valkey.orphan);
+    CHECK(valkey.note.empty());
+    CHECK(valkey.ticked);
     // One file for every platform, and the app: no platforms in the title.
     CHECK(by.at("Composer 2.11.2").kind == CleanupKind::Unknown);
     CHECK(left_text(by.at("Composer 2.11.2"), in.now) == "unknown");
