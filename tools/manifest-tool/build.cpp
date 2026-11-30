@@ -38,10 +38,10 @@ struct CatalogEntry {
     std::string_view upstream;
 };
 
-// The runtimes FloServer knows: Windows x64 (1.0), and FloServer's own
-// Linux builds at the end (D36.3). Add a row here before publishing a new
-// kind of runtime.
-constexpr std::array<CatalogEntry, 21> kCatalog = {{
+// The runtimes FloServer knows: Windows x64 (1.0), and the Linux ones at
+// the end: FloServer's own builds (D36.3), then Valkey's official one
+// (D39). Add a row here before publishing a new kind of runtime.
+constexpr std::array<CatalogEntry, 22> kCatalog = {{
     {"php", R"(php-{v}(-\d+)?-Win32-vs1[67]-x64\.zip)", "PHP-3.01", "windows-x64", "nts", R"(php-{v}(-\d+)?-nts-Win32-vs1[67]-x64\.zip)",
      "https://downloads.php.net/~windows/releases/archives/{file}"},
     {"mariadb", "", "GPL-2.0", "windows-x64", "", R"(mariadb-{v}-winx64\.zip)",
@@ -106,6 +106,11 @@ constexpr std::array<CatalogEntry, 21> kCatalog = {{
     // <name>-<v>-<platform>.tar.gz of release <name>-<v>-<build>. CDN only.
     {"php", "", "PHP-3.01", "linux-x64", "nts", R"(php-{v}-[1-9]\d{0,4}-linux-x64\.tar\.gz)", ""},
     {"nginx", "", "BSD-2-Clause", "linux-x64", "", R"(nginx-{v}-[1-9]\d{0,4}-linux-x64\.tar\.gz)", ""},
+    // Redis through Valkey on Linux (D39): the Valkey project's own build for
+    // Ubuntu 22.04 (it runs on 24.04 too); its 24.04 and arm64 builds aren't
+    // listed. Linux only: Windows keeps Garnet.
+    {"valkey", R"(valkey-{v}-(noble-x86_64|(jammy|noble)-arm64)\.tar\.gz)", "BSD-3-Clause", "linux-x64", "",
+     R"(valkey-{v}-jammy-x86_64\.tar\.gz)", "https://download.valkey.io/releases/{file}"},
 }};
 
 std::string join(std::initializer_list<std::string_view> parts) {
@@ -288,8 +293,14 @@ Classified classify(const std::string& path) {
         if (source || other_build) {
             c.note = true;
             c.parts.source = source_name && !other_build;
-            c.message = join({path, source ? ": source archive, not listed"
-                                           : ": another build of this release, not listed"});
+            // A tarball the catalog names as another build (Valkey's noble
+            // and arm64 ones) is said as such; one that is neither that nor
+            // "<name>-<v>.tar.gz" is a mistyped name or version folder.
+            const bool says_source = source_name || (other_build && file.find("-source.") != std::string::npos);
+            c.message = join({path, says_source   ? ": source archive, not listed"
+                                    : other_build ? ": another build of this release, not listed"
+                                                  : join({": not listed: the file name doesn't match a ", name, " ",
+                                                          version, " download; check the name and the version folder"})});
         } else {
             c.message = join({path, ": the file name doesn't match a ", name, " ", version,
                               " download; check the name and the version folder"});

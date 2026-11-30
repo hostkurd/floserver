@@ -65,6 +65,10 @@ struct FinderAnswer {
 // A GitHub "latest release" (api.github.com/repos/<o>/<r>/releases/latest):
 // its tag without `tag_prefix` ("v", "bun-v"); nothing for a pre-release or draft.
 [[nodiscard]] std::optional<std::string> parse_github_latest(std::string_view json, std::string_view tag_prefix);
+// D39: the newest stable Valkey of each series from valkey-io/valkey's
+// releases (a list): tags such as "9.2.1"; pre-releases, drafts and release
+// candidates are never taken.
+[[nodiscard]] std::vector<UpstreamVersion> parse_valkey_releases(std::string_view json);
 // python-build-standalone's latest release: the CPython versions of its
 // Windows x64 install_only_stripped builds, by series.
 [[nodiscard]] std::vector<UpstreamVersion> parse_python_release(std::string_view json);
@@ -107,10 +111,23 @@ struct ListKey {
 // runtimes (FloServer's own builds so far).
 inline constexpr std::array<std::string_view, 1> kOtherPlatforms = {"linux-x64"};
 [[nodiscard]] bool listed_on(std::string_view runtime, std::string_view platform);
+// D39: a runtime FloServer offers only off Windows (Redis through Valkey on
+// Linux), from its own project's downloads rather than FloServer's builds.
+struct OffWindowsRuntime {
+    std::string_view runtime;
+    std::string_view platform;
+};
+inline constexpr std::array<OffWindowsRuntime, 1> kOffWindowsOnly = {{{"valkey", "linux-x64"}}};
+// Whether `runtime`'s files on other platforms come from its own project
+// (Valkey) rather than FloServer's runtimes repository (PHP, nginx).
+[[nodiscard]] bool official_off_windows(std::string_view runtime);
+// D39 (Q3): a runtime the list carries in one series at a time (Valkey): only
+// its newest new series is offered, and adding it takes the older one out.
+[[nodiscard]] bool one_series_at_a_time(std::string_view runtime);
 // key -> versions for the list's CDN paths (<runtime>/<version>/<file>). A
 // runtime listed for Windows that FloServer also offers on another platform
 // gets that key too, empty until its first version, so it shows as a new
-// series there.
+// series there; so does each of kOffWindowsOnly, listed or not.
 [[nodiscard]] std::map<std::string, std::vector<std::string>> listed_from_paths(const std::vector<std::string>& paths);
 // key -> version -> build, for FloServer's own builds in the list.
 using ListedBuilds = std::map<std::string, std::map<std::string, int>>;

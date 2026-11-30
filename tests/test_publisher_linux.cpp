@@ -352,7 +352,10 @@ TEST_CASE("publisher linux: a newer build of a listed version is offered") {
     for (const UpdateRow& r : rows) {
         order.push_back(r.runtime + " " + r.series);
     }
-    CHECK(order == std::vector<std::string>{"php 8.5", "php@linux-x64 8.5", "php@linux-x64 8.4"});
+    // Valkey (D39) is asked in every list; not answered here, it says so, last.
+    CHECK(order == std::vector<std::string>{"php 8.5", "php@linux-x64 8.5", "php@linux-x64 8.4", "valkey@linux-x64 "});
+    CHECK(rows.back().kind == UpdateKind::Failed);
+    CHECK(rows.back().title == "Valkey (Linux)");
 }
 
 TEST_CASE("publisher linux: a key with nothing built yet says so") {

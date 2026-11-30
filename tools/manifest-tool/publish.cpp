@@ -291,7 +291,7 @@ std::string file_title(std::string_view runtime, std::string_view version, std::
 }
 
 std::string runtime_title(std::string_view runtime, std::string_view version, std::string_view variant) {
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 19> kNames = {{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 20> kNames = {{
         {"php", "PHP"},
         {"mariadb", "MariaDB"},
         {"node", "Node.js"},
@@ -306,6 +306,7 @@ std::string runtime_title(std::string_view runtime, std::string_view version, st
         {"mysql", "MySQL"},
         {"postgresql", "PostgreSQL"},
         {"garnet", "Garnet"},
+        {"valkey", "Valkey"},
         {"dotnet", ".NET runtime"},
         {"php-redis", "phpredis"},
         {"bun", "Bun"},
@@ -463,8 +464,12 @@ OfficialSource official_source(std::string_view path) {
         s.kind = Kind::Sums;
         s.name = ours->asset;
         s.urls = {ours->url + ".sha256"};
+    } else if (p.runtime == "valkey" && p.platform == "linux-x64") {
+        // D39: each Valkey archive has its own .sha256 next to it ("<hash>  <file>").
+        s.kind = Kind::Sums;
+        s.urls = {"https://download.valkey.io/releases/" + p.file + ".sha256"};
     } else if (!p.platform.empty() && p.platform != "windows-x64" && p.platform != "any") {
-        return s;  // Unknown: only our own builds are listed for other platforms so far
+        return s;  // Unknown: only our own builds and Valkey are listed for other platforms so far
     } else if (p.runtime == "php") {
         s.kind = Kind::Sums;
         s.urls = {"https://downloads.php.net/~windows/releases/sha256sum.txt",

@@ -25,9 +25,10 @@ using core::Version;
 constexpr std::size_t kMaxAnswer = std::size_t{8} * 1024 * 1024;  // python-build-standalone's release is ~2 MB
 
 // The order the Publisher lists runtimes in (its catalog's), for the rows.
-constexpr std::array<std::string_view, 18> kOrder = {
+constexpr std::array<std::string_view, 19> kOrder = {
     "php",    "mariadb",    "mysql",   "postgresql", "nginx",   "apache",  "composer", "node",   "bun",
-    "deno",   "python",     "wordpress", "phpmyadmin", "adminer", "mailpit", "garnet",   "dotnet", "php-redis"};
+    "deno",   "python",     "wordpress", "phpmyadmin", "adminer", "mailpit", "garnet",   "valkey", "dotnet",
+    "php-redis"};
 
 std::size_t order_of(std::string_view key) {
     const std::string runtime = split_list_key(key).runtime;
@@ -134,6 +135,13 @@ bool listed_on(std::string_view runtime, std::string_view platform) {
     return platform == "linux-x64" && (runtime == "php" || runtime == "nginx");
 }
 
+bool one_series_at_a_time(std::string_view runtime) { return runtime == "valkey"; }
+
+bool official_off_windows(std::string_view runtime) {
+    return std::any_of(kOffWindowsOnly.begin(), kOffWindowsOnly.end(),
+                       [runtime](const OffWindowsRuntime& r) { return r.runtime == runtime; });
+}
+
 ListedBuilds listed_builds_from_paths(const std::vector<std::string>& paths) {
     ListedBuilds out;
     for (const std::string& path : paths) {
@@ -173,6 +181,9 @@ std::map<std::string, std::vector<std::string>> listed_from_paths(const std::vec
                 (void)listed[list_key(runtime, platform)];
             }
         }
+    }
+    for (const OffWindowsRuntime& r : kOffWindowsOnly) {
+        (void)listed[list_key(r.runtime, r.platform)];
     }
     return listed;
 }
@@ -439,6 +450,29 @@ std::optional<std::string> parse_github_latest(std::string_view text, std::strin
     return Version::parse(tag) ? std::optional<std::string>(tag) : std::nullopt;
 }
 
+std::vector<UpstreamVersion> parse_valkey_releases(std::string_view text) {
+    const auto doc = parse_json(text);
+    std::vector<std::string> versions;
+    if (doc && doc->is_array()) {
+        for (const json& r : *doc) {
+            if (!r.is_object()) {
+                continue;
+            }
+            const auto flag = [&r](const char* key) {
+                return r.contains(key) && r.at(key).is_boolean() && r.at(key).get<bool>();
+            };
+            // "9.2.1" only: never "9.2.0-rc1", "v9.2.1" or "9.2" (a tag
+            // that isn't a release Valkey builds archives for).
+            static const std::regex re(R"(\d{1,3}\.\d{1,3}\.\d{1,4})");
+            const std::string tag = text_of(r, "tag_name");
+            if (!flag("prerelease") && !flag("draft") && std::regex_match(tag, re)) {
+                versions.push_back(tag);
+            }
+        }
+    }
+    return newest_by_series("valkey", versions);
+}
+
 std::vector<UpstreamVersion> parse_python_release(std::string_view text) {
     static const std::regex re(R"(^cpython-(\d+\.\d+\.\d+)\+\d{8}-x86_64-pc-windows-msvc-install_only_stripped\.tar\.gz$)");
     const auto doc = parse_json(text);
@@ -513,6 +547,13 @@ bool update_series_wanted(std::string_view key, std::string_view series,
     }
     if (runtime == "python") {
         return at_least("3.12");
+    }
+    if (runtime == "valkey") {
+        // D39 (Q3): 9.2 or later, then only a series newer than the listed
+        // one (compare_updates offers just the newest of them).
+        return at_least("9.2") && std::all_of(listed_series.begin(), listed_series.end(), [&series](const std::string& l) {
+                   return newer(series, l);
+               });
     }
     // Others: only a series newer than any listed (a new nginx stable branch,
     // a new Composer or WordPress minor).
@@ -623,6 +664,21 @@ std::vector<UpdateRow> compare_updates(const std::map<std::string, std::vector<s
             }
         }
     }
+    // D39 (Q3): a runtime listed one series at a time is offered only its
+    // newest new series (Valkey 9.3 and 10.0 out: 10.0 alone).
+    std::map<std::string, std::string> newest_new;
+    for (const UpdateRow& r : out) {
+        if (r.kind == UpdateKind::NewSeries && one_series_at_a_time(split_list_key(r.runtime).runtime)) {
+            std::string& n = newest_new[r.runtime];
+            if (n.empty() || newer(r.series, n)) {
+                n = r.series;
+            }
+        }
+    }
+    std::erase_if(out, [&](const UpdateRow& r) {
+        const auto n = newest_new.find(r.runtime);
+        return r.kind == UpdateKind::NewSeries && n != newest_new.end() && r.series != n->second;
+    });
     std::stable_sort(out.begin(), out.end(), [](const UpdateRow& a, const UpdateRow& b) {
         if (order_of(a.runtime) != order_of(b.runtime)) {
             return order_of(a.runtime) < order_of(b.runtime);
@@ -736,7 +792,11 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                 read = false;
             }
         };
-        if (const ListKey k = split_list_key(runtime); !k.platform.empty()) {
+        if (split_list_key(runtime).runtime == "valkey") {
+            // D39: Valkey's own releases (stable tags only); its archives are
+            // on download.valkey.io, fetched by plan_fetch.
+            via("https://api.github.com/repos/valkey-io/valkey/releases?per_page=100", parse_valkey_releases);
+        } else if (const ListKey k = split_list_key(runtime); !k.platform.empty()) {
             // D36.3: FloServer's own builds, from its runtimes repository.
             via("https://api.github.com/repos/" + std::string(kRuntimesRepo) + "/releases?per_page=100",
                 [&](std::string_view t) { return parse_our_releases(t, k.runtime, k.platform); });
