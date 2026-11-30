@@ -296,7 +296,8 @@ Classified classify(const std::string& path) {
             // A tarball the catalog names as another build (Valkey's noble
             // and arm64 ones) is said as such; one that is neither that nor
             // "<name>-<v>.tar.gz" is a mistyped name or version folder.
-            c.message = join({path, source_name   ? ": source archive, not listed"
+            const bool says_source = source_name || (other_build && file.find("-source.") != std::string::npos);
+            c.message = join({path, says_source   ? ": source archive, not listed"
                                     : other_build ? ": another build of this release, not listed"
                                                   : join({": not listed: the file name doesn't match a ", name, " ",
                                                           version, " download; check the name and the version folder"})});

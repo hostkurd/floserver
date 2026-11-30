@@ -576,6 +576,19 @@ ListChange add_to_list(std::vector<PublishFile> files, const std::vector<std::st
             change.problems.push_back(path + ": the list already has a newer build of it (" + newer_build->path + ")");
             continue;
         }
+        // D39: one series at a time: never an older Valkey beside a newer one
+        // (9.3.0 and the 9.2.2 patch ticked together keep 9.3.0 alone).
+        const auto newer_listed = std::find_if(files.begin(), files.end(), [&](const PublishFile& f) {
+            const CdnPath o = describe_cdn_path(f.path);
+            const auto ov = Version::parse(o.version);
+            return one_series_at_a_time(n.runtime) && o.listable && ov && o.runtime == n.runtime &&
+                   o.variant == n.variant && o.platform == n.platform && *nv < *ov;
+        });
+        if (newer_listed != files.end()) {
+            change.problems.push_back(path + ": the list already has a newer " + runtime_title(n.runtime, "", "") +
+                                      "(" + newer_listed->path + "); it carries one series at a time");
+            continue;
+        }
         std::erase_if(files, [&](const PublishFile& f) {
             const CdnPath o = describe_cdn_path(f.path);
             const auto ov = Version::parse(o.version);

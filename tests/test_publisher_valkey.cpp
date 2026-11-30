@@ -65,6 +65,8 @@ TEST_CASE("publisher valkey: its CDN name, platform and licence") {
         CHECK(o.problem.find("doesn't match a valkey") != std::string::npos);
     }
     CHECK(describe_cdn_path("valkey/9.2.1/valkey-9.2.1.tar.gz").problem.find("source archive") != std::string::npos);
+    CHECK(describe_cdn_path("phpmyadmin/5.2.3/phpMyAdmin-5.2.3-source.tar.gz").problem.find("source archive") !=
+          std::string::npos);
     CHECK_FALSE(describe_cdn_path("valkey/9.2.1/valkey-9.2.1-jammy-x86_64.zip").listable);
 }
 
@@ -232,6 +234,18 @@ TEST_CASE("publisher valkey: added to the list beside Windows' Garnet, never an 
     REQUIRE(next.files.size() == 1);
     CHECK(next.files[0].path == "valkey/9.3.0/valkey-9.3.0-jammy-x86_64.tar.gz");
     CHECK(next.left_out == std::vector<std::string>{"valkey/9.2.2/valkey-9.2.2-jammy-x86_64.tar.gz"});
+    // Ticked together, the patch of the older series is refused, in either order.
+    for (const std::vector<std::string>& order :
+         {std::vector<std::string>{"valkey/9.3.0/valkey-9.3.0-jammy-x86_64.tar.gz", "valkey/9.2.3/valkey-9.2.3-jammy-x86_64.tar.gz"},
+          std::vector<std::string>{"valkey/9.2.3/valkey-9.2.3-jammy-x86_64.tar.gz", "valkey/9.3.0/valkey-9.3.0-jammy-x86_64.tar.gz"}}) {
+        const ListChange both = add_to_list({listed_922}, order);
+        REQUIRE(both.files.size() == 1);
+        CHECK(both.files[0].path == "valkey/9.3.0/valkey-9.3.0-jammy-x86_64.tar.gz");
+        if (order[0].starts_with("valkey/9.3.0")) {
+            REQUIRE(both.problems.size() == 1);
+            CHECK(both.problems[0].find("one series at a time") != std::string::npos);
+        }
+    }
     // PHP's series still stay side by side.
     CHECK_FALSE(one_series_at_a_time("php"));
 }
