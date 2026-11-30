@@ -267,6 +267,14 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
     };
     const auto simple = [&](const std::string& base, const std::string& file) { add(base + file, file); };
     std::string error;
+    if (const ListKey key = split_list_key(row.runtime); official_off_windows(key.runtime)) {
+        // D39: the Valkey project's own Ubuntu 22.04 x86_64 archive (Q2),
+        // checked against its .sha256 when published.
+        plan.title = runtime_title(key.runtime, v, "") + " (Linux)";
+        const std::string file = "valkey-" + v + "-jammy-x86_64.tar.gz";
+        plan.files.push_back({"https://download.valkey.io/releases/" + file, key.runtime + "/" + v + "/" + file, {}});
+        return plan;
+    }
     if (const ListKey key = split_list_key(row.runtime); !key.platform.empty()) {
         // D36.3: FloServer's own build, the highest build of this version
         // in its runtimes repository's releases.
