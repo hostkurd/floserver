@@ -143,7 +143,7 @@ constexpr std::array<CatalogEntry, 44> kCatalog = {{
     {"mariadb", "", "GPL-2.0", "macos-arm64", "", R"(mariadb-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
     {"valkey", "", "BSD-3-Clause", "macos-arm64", "", R"(valkey-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
     // ...and the projects' own. MySQL's name carries the macOS it was built on.
-    {"mysql", "", "GPL-2.0", "macos-arm64", "", R"(mysql-{v}-macos1\d-arm64\.tar\.gz)",
+    {"mysql", "", "GPL-2.0", "macos-arm64", "", R"(mysql-{v}-macos(1[45]|2\d)-arm64\.tar\.gz)",
      "https://cdn.mysql.com/Downloads/MySQL-8.4/{file}"},
     {"node", "", "MIT", "macos-arm64", "", R"(node-v{v}-darwin-arm64\.tar\.gz)", "https://nodejs.org/dist/v{v}/{file}"},
     {"bun", "", "MIT", "macos-arm64", "", R"(bun-darwin-aarch64\.zip)",

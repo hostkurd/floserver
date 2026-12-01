@@ -589,6 +589,23 @@ std::vector<UpdateRow> compare_updates(const std::map<std::string, std::vector<s
         for (const auto& [s, v] : have) {
             listed_series.push_back(s);
         }
+        // D40: Linux and macOS are offered the series the Windows list has
+        // (Bun 1.3 beside 1.4), so the platforms can match; with none of
+        // their own yet, newer series are judged against Windows' too.
+        std::set<std::string> windows_series;
+        if (const ListKey key = split_list_key(runtime); !key.platform.empty()) {
+            if (const auto w = listed.find(key.runtime); w != listed.end()) {
+                for (const std::string& v : w->second) {
+                    windows_series.insert(update_series(key.runtime, v));
+                }
+            }
+        }
+        const std::vector<std::string> judged_against =
+            versions.empty() && !windows_series.empty() ? std::vector<std::string>(windows_series.begin(), windows_series.end())
+                                                        : listed_series;
+        const auto wanted = [&](const std::string& series) {
+            return windows_series.contains(series) || update_series_wanted(runtime, series, judged_against);
+        };
         const auto f = found.find(runtime);
         if (f != found.end() && f->second.not_yet) {
             continue;  // D40: not built for this platform yet, and not listed
@@ -608,8 +625,7 @@ std::vector<UpdateRow> compare_updates(const std::map<std::string, std::vector<s
         // newest minor and 2.2.)
         const bool any_listed = std::any_of(f->second.versions.begin(), f->second.versions.end(),
                                             [&](const UpstreamVersion& u) {
-                                                return have.contains(u.series) ||
-                                                       update_series_wanted(runtime, u.series, listed_series);
+                                                return have.contains(u.series) || wanted(u.series);
                                             });
         if (!any_listed) {
             UpdateRow row;
@@ -652,7 +668,7 @@ std::vector<UpdateRow> compare_updates(const std::map<std::string, std::vector<s
                     row.ticked = false;
                     row.detail = "check that its Windows builds are out for each PHP series";
                 }
-            } else if (update_series_wanted(runtime, u.series, listed_series)) {
+            } else if (wanted(u.series)) {
                 row.kind = UpdateKind::NewSeries;
             } else {
                 continue;
@@ -734,9 +750,6 @@ std::optional<std::string> ask(core::HttpTransport& http, const std::string& url
     return body;
 }
 
-// Whether a file is there: its first bytes are asked for and the rest left.
-// The HTTP status, or 0 when nothing answered.
-// `zip`: its first bytes are a zip's ("PK\3\4"), not a page it was sent to.
 }  // namespace
 
 // "zip", "tar.gz", "tar.xz" by the file's name.
@@ -764,6 +777,63 @@ int archive_exists(core::HttpTransport& http, const std::string& url, const std:
     return reply.status == 200 && !right ? -1 : reply.status;
 }
 
+std::optional<std::string> our_releases_text(core::HttpTransport& http, const std::atomic<bool>* cancel,
+                                             std::string& error) {
+    // GitHub gives 100 releases a page, newest first: up to 5 pages, so a
+    // runtime built rarely (MariaDB for macOS) isn't missed behind PHP's.
+    json all = json::array();
+    for (int page = 1; page <= 5; ++page) {
+        std::string url(kOurReleases);
+        if (page > 1) {
+            url += "&page=";
+            url += std::to_string(page);
+        }
+        auto text = ask(http, url, cancel, error);
+        if (!text) {
+            if (page > 1) {
+                error.insert(0, url + ": ");
+            }
+            return std::nullopt;
+        }
+        const auto doc = parse_json(*text);
+        if (!doc || !doc->is_array()) {
+            return text;  // said as unreadable by the reader, as before
+        }
+        for (const json& r : *doc) {
+            all.push_back(r);
+        }
+        if (doc->size() < 100) {
+            break;
+        }
+    }
+    return all.dump();
+}
+
+std::vector<UpstreamVersion> parse_github_releases(std::string_view text, std::string_view tag_prefix,
+                                                   std::string_view runtime) {
+    const auto doc = parse_json(text);
+    std::vector<std::string> versions;
+    if (doc && doc->is_array()) {
+        for (const json& r : *doc) {
+            if (!r.is_object()) {
+                continue;
+            }
+            const auto flag = [&r](const char* key) {
+                return r.contains(key) && r.at(key).is_boolean() && r.at(key).get<bool>();
+            };
+            std::string tag = text_of(r, "tag_name");
+            static const std::regex re(R"(\d{1,4}\.\d{1,4}\.\d{1,4})");
+            if (!flag("prerelease") && !flag("draft") && tag.starts_with(tag_prefix)) {
+                tag.erase(0, tag_prefix.size());
+                if (std::regex_match(tag, re)) {
+                    versions.push_back(tag);
+                }
+            }
+        }
+    }
+    return newest_by_series(runtime, versions);
+}
+
 // D28, D40: Oracle's names for a MySQL 8.4 version on a platform ("" is
 // Windows). macOS's carries the macOS it's built on, newest first.
 std::vector<std::string> mysql_files(const std::string& v, std::string_view platform) {
@@ -771,8 +841,10 @@ std::vector<std::string> mysql_files(const std::string& v, std::string_view plat
         return {"mysql-" + v + "-linux-glibc2.28-x86_64-minimal.tar.xz"};
     }
     if (platform == "macos-arm64") {
+        // Oldest macOS first, so a build runs on as many Macs as it can
+        // (Apple went from macOS 15 to 26).
         std::vector<std::string> out;
-        for (int mac = 17; mac >= 14; --mac) {
+        for (const int mac : {14, 15, 26, 27}) {
             out.push_back("mysql-" + v + "-macos" + std::to_string(mac) + "-arm64.tar.gz");
         }
         return out;
@@ -794,10 +866,25 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
     std::map<std::string, FinderAnswer> out;
     // One address per runtime, then how to read it. A runtime whose answer
     // is two steps (MariaDB) reads the second in its own step.
+    // D40: one answer per address for the whole check: Linux's and macOS's
+    // keys ask the same sites as Windows' (GitHub allows 60 asks an hour).
+    std::map<std::string, std::pair<std::optional<std::string>, std::string>> answers;
+    const auto fetch = [&](const std::string& url, std::string& error) -> std::optional<std::string> {
+        const auto known = answers.find(url);
+        if (known != answers.end()) {
+            error = known->second.second;
+            return known->second.first;
+        }
+        auto text = url == kOurReleases ? our_releases_text(http, cancel, error) : ask(http, url, cancel, error);
+        if (cancel == nullptr || !cancel->load()) {
+            answers[url] = {text, error};
+        }
+        return text;
+    };
     const auto get = [&](FinderAnswer& a, const std::string& url) -> std::optional<std::string> {
         a.source = url;
         std::string error;
-        auto text = ask(http, url, cancel, error);
+        auto text = fetch(url, error);
         if (!text) {
             a.problem = url + ": " + error;
         } else if (!save_dir.empty()) {
@@ -837,7 +924,7 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
         const std::string& name = k.platform.empty() ? runtime : k.runtime;
         if (!k.platform.empty() && ours_on(k.runtime, k.platform)) {
             // D36.3: FloServer's own builds, from its runtimes repository.
-            via("https://api.github.com/repos/" + std::string(kRuntimesRepo) + "/releases?per_page=100",
+            via(std::string(kOurReleases),
                 [&](std::string_view t) { return parse_our_releases(t, k.runtime, k.platform); });
             if (read && got.empty()) {
                 if (versions.empty()) {
@@ -931,6 +1018,9 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                     const auto v = parse_dotnet_releases(t);
                     return v ? std::vector<UpstreamVersion>{{channel, *v}} : std::vector<UpstreamVersion>{};
                 });
+        } else if (name == "bun") {
+            via("https://api.github.com/repos/oven-sh/bun/releases?per_page=100",
+                [](std::string_view t) { return parse_github_releases(t, "bun-v", "bun"); });
         } else if (name == "mariadb") {
             if (const auto majors = get(a, "https://downloads.mariadb.org/rest-api/mariadb/")) {
                 for (const std::string& series : parse_mariadb_majors(*majors)) {
@@ -950,9 +1040,10 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                 read = false;
             }
         } else {
-            // GitHub releases: Bun, Deno, Mailpit, Garnet.
+            // GitHub releases: Bun (each series' newest: a project names its
+            // Bun's minor, and every platform needs the series Windows lists),
+            // then Deno, Mailpit, Garnet (the latest only).
             const std::map<std::string, std::pair<std::string, std::string>> github = {
-                {"bun", {"oven-sh/bun", "bun-v"}},
                 {"deno", {"denoland/deno", "v"}},
                 {"mailpit", {"axllent/mailpit", "v"}},
                 {"adminer", {"vrana/adminer", "v"}},

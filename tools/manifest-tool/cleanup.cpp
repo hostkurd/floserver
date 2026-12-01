@@ -761,7 +761,7 @@ std::vector<PlatformGap> platform_gaps(const std::vector<std::string>& paths) {
     for (const auto& [runtime, series_map] : by) {
         const PlatformSet& all = runtime_platforms[runtime];
         if (all.size() < 2) {
-            continue;  // one platform only: Apache, MariaDB today
+            continue;  // one platform only (Composer and the other "any" files, Garnet)
         }
         for (const auto& [series, per] : series_map) {
             // The newest version of the series on any platform.

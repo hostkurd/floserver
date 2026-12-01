@@ -72,6 +72,14 @@ struct FinderAnswer {
 // releases (a list): tags such as "9.2.1"; pre-releases, drafts and release
 // candidates are never taken.
 [[nodiscard]] std::vector<UpstreamVersion> parse_valkey_releases(std::string_view json);
+// floserver-runtimes' releases, up to 500 (5 pages), as one JSON array.
+inline constexpr std::string_view kOurReleases = "https://api.github.com/repos/hostkurd/floserver-runtimes/releases?per_page=100";
+[[nodiscard]] std::optional<std::string> our_releases_text(core::HttpTransport& http, const std::atomic<bool>* cancel,
+                                                           std::string& error);
+// The newest stable version of each series from a GitHub releases list
+// whose tags are <prefix><x.y.z> (Bun's "bun-v1.4.5").
+[[nodiscard]] std::vector<UpstreamVersion> parse_github_releases(std::string_view json, std::string_view tag_prefix,
+                                                                 std::string_view runtime);
 // "zip", "tar.gz" or "tar.xz", by a file's name.
 [[nodiscard]] std::string archive_kind(std::string_view file);
 // The HTTP status of `url`, or -1 when it answers 200 with something that
@@ -82,7 +90,9 @@ struct FinderAnswer {
 // Windows); macOS's carries the macOS it was built on, so there are several.
 [[nodiscard]] std::vector<std::string> mysql_files(const std::string& v, std::string_view platform);
 // python-build-standalone's latest release: the CPython versions of its
-// Windows x64 install_only_stripped builds, by series.
+// Windows x64 install_only_stripped builds, by series. Linux and macOS use
+// the same versions (the release builds every platform; Get selected says
+// so if one is missing).
 [[nodiscard]] std::vector<UpstreamVersion> parse_python_release(std::string_view json);
 // apachelounge.com/download/: the Win64 httpd zips ("httpd-2.4.69-261002-Win64-VS18.zip").
 [[nodiscard]] std::vector<UpstreamVersion> parse_apachelounge_page(std::string_view html);
@@ -129,7 +139,6 @@ struct PlatformRuntime {
     PlatformSource source;
     bool always = false;  // asked even when the list has none of it on Windows (Valkey: Windows has Garnet)
 };
-inline constexpr std::array<std::string_view, 2> kOtherPlatforms = {"linux-x64", "macos-arm64"};
 inline constexpr std::array<PlatformRuntime, 24> kPlatformRuntimes = {{
     // Linux x64
     {"php", "linux-x64", PlatformSource::Ours},

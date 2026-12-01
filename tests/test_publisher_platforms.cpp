@@ -189,6 +189,7 @@ TEST_CASE("publisher platforms: Get selected downloads each project's file") {
          {"https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13-linux-glibc2.28-x86_64-minimal.tar.xz"},
          {"mysql/8.4.13/mysql-8.4.13-linux-glibc2.28-x86_64-minimal.tar.xz"}, "MySQL 8.4.13 (Linux)"},
     };
+    http.serve("https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13-linux-glibc2.28-x86_64-minimal.tar.xz", {200, kXz});
     for (const Plan& want : plans) {
         INFO(want.key);
         const FetchPlan plan = plan_fetch(http, row_of(want.key, want.latest), {});
@@ -204,9 +205,9 @@ TEST_CASE("publisher platforms: Get selected downloads each project's file") {
 
     SUBCASE("MySQL for macOS: the macOS Oracle built it on") {
         const std::string base = "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13-macos";
-        http.serve(base + "17-arm64.tar.gz", {404, ""});
-        http.serve(base + "16-arm64.tar.gz", {404, ""});
+        http.serve(base + "14-arm64.tar.gz", {404, ""});
         http.serve(base + "15-arm64.tar.gz", {200, kGz});
+        http.serve(base + "26-arm64.tar.gz", {200, kGz});  // the oldest macOS wins
         const FetchPlan plan = plan_fetch(http, row_of("mysql@macos-arm64", "8.4.13"), {});
         CHECK(plan.problem.empty());
         REQUIRE(plan.files.size() == 1);
@@ -216,13 +217,30 @@ TEST_CASE("publisher platforms: Get selected downloads each project's file") {
     }
     SUBCASE("MySQL for macOS that Oracle doesn't have") {
         for (const char* folder : {"https://cdn.mysql.com/Downloads/MySQL-8.4/", "https://cdn.mysql.com/archives/mysql-8.4/"}) {
-            for (int mac = 14; mac <= 17; ++mac) {
+            for (const int mac : {14, 15, 26, 27}) {
                 http.serve(std::string(folder) + "mysql-8.4.99-macos" + std::to_string(mac) + "-arm64.tar.gz", {404, ""});
             }
         }
         const FetchPlan plan = plan_fetch(http, row_of("mysql@macos-arm64", "8.4.99"), {});
         CHECK(plan.files.empty());
-        CHECK(plan.problem == "Oracle has no macOS arm64 tar.gz of MySQL 8.4.99");
+        CHECK(plan.problem == "Oracle has no macOS build of MySQL 8.4.99");
+    }
+    SUBCASE("MySQL for Linux moved to Oracle's archive between Check and Get") {
+        const std::string name = "mysql-8.4.12-linux-glibc2.28-x86_64-minimal.tar.xz";
+        http.serve("https://cdn.mysql.com/Downloads/MySQL-8.4/" + name, {404, ""});
+        http.serve("https://cdn.mysql.com/archives/mysql-8.4/" + name, {200, kXz});
+        const FetchPlan plan = plan_fetch(http, row_of("mysql@linux-x64", "8.4.12"), {});
+        REQUIRE(plan.files.size() == 1);
+        CHECK(plan.files[0].url == "https://cdn.mysql.com/archives/mysql-8.4/" + name);
+    }
+    SUBCASE("MySQL: a network failure isn't said as Oracle not having it") {
+        const FetchPlan plan = plan_fetch(http, row_of("mysql@linux-x64", "8.4.11"), {});  // nothing served: no answer
+        CHECK(plan.problem.find("couldn't find MySQL 8.4.11 for Linux") != std::string::npos);
+        CHECK(plan.problem.find("no answer") != std::string::npos);
+    }
+    SUBCASE("a macOS 26 build is listable") {
+        CHECK(describe_cdn_path("mysql/8.4.14/mysql-8.4.14-macos26-arm64.tar.gz").listable);
+        CHECK_FALSE(describe_cdn_path("mysql/8.4.14/mysql-8.4.14-macos13-arm64.tar.gz").listable);
     }
     SUBCASE("Python: the build of python-build-standalone's latest release for the platform") {
         const std::string a = "cpython-3.13.18+20261026-aarch64-apple-darwin-install_only_stripped.tar.gz";
@@ -319,4 +337,58 @@ TEST_CASE("publisher platforms: a project's download not there yet is said as su
     add_platform_notes(rows);
     CHECK(rows[0].note == "Linux 24.12.0 isn't on its site yet");
     CHECK(rows[1].note.empty());
+}
+
+TEST_CASE("publisher platforms: Linux and macOS are offered the series the Windows list has") {
+    std::map<std::string, FinderAnswer> found;
+    for (const char* key : {"bun", "bun@linux-x64", "bun@macos-arm64"}) {
+        found[key].versions = {{"1.3", "1.3.15"}, {"1.4", "1.4.5"}, {"1.2", "1.2.23"}};
+    }
+    const std::map<std::string, std::vector<std::string>> listed = {
+        {"bun", {"1.3.14", "1.4.5"}}, {"bun@linux-x64", {"1.4.5"}}, {"bun@macos-arm64", {}}};
+    std::set<std::string> rows;
+    for (const UpdateRow& r : compare_updates(listed, found, {})) {
+        rows.insert(r.runtime + " " + r.series + " " + std::to_string(static_cast<int>(r.kind)));
+    }
+    const auto kind = [](UpdateKind k) { return std::to_string(static_cast<int>(k)); };
+    CHECK(rows == std::set<std::string>{
+                      "bun 1.3 " + kind(UpdateKind::Update), "bun 1.4 " + kind(UpdateKind::UpToDate),
+                      // Linux has 1.4: 1.3 is offered because Windows has it; never 1.2.
+                      "bun@linux-x64 1.3 " + kind(UpdateKind::NewSeries), "bun@linux-x64 1.4 " + kind(UpdateKind::UpToDate),
+                      "bun@macos-arm64 1.3 " + kind(UpdateKind::NewSeries), "bun@macos-arm64 1.4 " + kind(UpdateKind::NewSeries)});
+}
+
+TEST_CASE("publisher platforms: one check asks each site once") {
+    FakeTransport http;
+    http.serve("https://api.github.com/repos/denoland/deno/releases/latest", {200, R"({"tag_name":"v2.9.8"})"});
+    http.serve(std::string(kOurReleases),
+               {200, "[" + release_json("php-8.5.13-1", "php-8.5.13-linux-x64.tar.gz") + "]"});
+    const auto found = find_updates(http,
+                                    {{"deno", {"2.9.7"}}, {"deno@linux-x64", {}}, {"deno@macos-arm64", {}}, {"php@linux-x64", {}},
+                                     {"php@macos-arm64", {}}, {"apache@linux-x64", {}}, {"valkey@macos-arm64", {}}},
+                                    nullptr, {}, "");
+    CHECK(http.requests("https://api.github.com/repos/denoland/deno/releases/latest") == 1);
+    CHECK(http.requests(std::string(kOurReleases)) == 1);
+    CHECK(found.at("php@linux-x64").versions.size() == 1);
+    CHECK(found.at("php@macos-arm64").not_yet);
+    CHECK(found.at("apache@linux-x64").not_yet);
+}
+
+TEST_CASE("publisher platforms: floserver-runtimes' releases past the first page") {
+    FakeTransport http;
+    std::string page1 = "[";
+    for (int i = 0; i < 100; ++i) {
+        page1 += (i == 0 ? "" : ",") + release_json("php-8.5." + std::to_string(i) + "-1", "php-8.5." + std::to_string(i) + "-linux-x64.tar.gz");
+    }
+    page1 += "]";
+    http.serve(std::string(kOurReleases), {200, page1});
+    http.serve(std::string(kOurReleases) + "&page=2",
+               {200, "[" + release_json("mariadb-11.4.9-1", "mariadb-11.4.9-macos-arm64.tar.gz") + "]"});
+    const auto found = find_updates(http, {{"mariadb@macos-arm64", {}}}, nullptr, {}, "");
+    REQUIRE(found.at("mariadb@macos-arm64").versions.size() == 1);
+    CHECK(found.at("mariadb@macos-arm64").versions[0].version == "11.4.9");
+    CHECK(http.requests(std::string(kOurReleases) + "&page=3") == 0);
+    const FetchPlan plan = plan_fetch(http, row_of("mariadb@macos-arm64", "11.4.9"), {});
+    REQUIRE(plan.files.size() == 1);
+    CHECK(plan.files[0].cdn_path == "mariadb/11.4.9/mariadb-11.4.9-1-macos-arm64.tar.gz");
 }

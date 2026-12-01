@@ -275,9 +275,7 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
     if (!platform.empty() && ours_on(r, platform)) {
         // D36.3: FloServer's own build, the highest build of this version
         // in its runtimes repository's releases.
-        const std::string releases =
-            "https://api.github.com/repos/" + std::string(kRuntimesRepo) + "/releases?per_page=100";
-        if (const auto text = get_text(http, releases, cancel, error)) {
+        if (const auto text = our_releases_text(http, cancel, error)) {
             if (const auto found = find_our_release(*text, r, v, platform)) {
                 add(found->url, found->file);
             } else {
@@ -336,22 +334,33 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
     } else if (r == "composer") {
         simple("https://getcomposer.org/download/" + v + "/", "composer.phar");
     } else if (r == "mysql") {
-        // macOS's name carries the macOS it was built on: the one Oracle has.
-        // Downloads/ keeps the current release; an older one is in archives/.
+        // Windows: the current release's zip. Linux and macOS: the one Oracle
+        // has, current or archived (macOS's name carries the macOS it was
+        // built on).
         const std::vector<std::string> names = mysql_files(v, platform);
-        if (names.size() == 1) {
+        if (platform.empty()) {
             simple("https://cdn.mysql.com/Downloads/MySQL-8.4/", names.front());
         } else {
+            std::string trouble;
             for (const std::string base :
                  {"https://cdn.mysql.com/Downloads/MySQL-8.4/", "https://cdn.mysql.com/archives/mysql-8.4/"}) {
                 for (const std::string& name : names) {
-                    if (plan.files.empty() && archive_exists(http, base + name, cancel, archive_kind(name)) == 200) {
+                    if (!plan.files.empty()) {
+                        break;
+                    }
+                    const int status = archive_exists(http, base + name, cancel, archive_kind(name));
+                    if (status == 200) {
                         simple(base, name);
+                    } else if (status != 404 && trouble.empty()) {
+                        trouble = base + name + (status == 0 ? ": no answer" : status == -1 ? ": not an archive"
+                                                                                             : ": HTTP " + std::to_string(status));
                     }
                 }
             }
             if (plan.files.empty()) {
-                plan.problem = "Oracle has no macOS arm64 tar.gz of MySQL " + v;
+                plan.problem = trouble.empty() ? "Oracle has no " + platform_name(platform) + " build of MySQL " + v
+                                               : "couldn't find MySQL " + v + " for " + platform_name(platform) + " (" +
+                                                     trouble + ")";
             }
         }
     } else if (r == "nginx") {
