@@ -60,7 +60,7 @@ struct CdnPath {
     std::string version;
     std::string file;
     std::string variant;    // the catalog's, such as Bun's "baseline"; php-redis's "php8-4", from the file name
-    std::string platform;   // the catalog's: "windows-x64", "linux-x64", "any"
+    std::string platform;   // the catalog's: "windows-x64", "linux-x64", "macos-arm64", "any"
     bool listable = false;  // the list can carry it
     bool source = false;    // a source archive (.tar.gz/.tar.xz) of a catalog runtime, never listed
     std::string problem;    // why not, when it can't ("<path>: ...")

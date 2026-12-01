@@ -203,7 +203,7 @@ TEST_CASE("updates: every site asked once, a failed one doesn't stop the others"
     http.serve("https://downloads.mariadb.org/rest-api/mariadb/11.8/latest/", {200, R"({"releases":{"11.8.10":{}}})"});
     http.serve("https://downloads.mariadb.org/rest-api/mariadb/11.4/latest/", {200, R"({"releases":{"11.4.14":{}}})"});
     http.serve("https://api.github.com/repos/axllent/mailpit/releases/latest", {200, "<html>not json</html>"});
-    http.serve("https://api.github.com/repos/oven-sh/bun/releases/latest", {403, "{}"});
+    http.serve("https://api.github.com/repos/oven-sh/bun/releases?per_page=100", {403, "{}"});
     // MySQL: the next patches' zips on Oracle's download server, until one isn't there.
     // MySQL: the next patches' zips on Oracle's download server; 8.4.14 has
     // already moved to its archive, so a gap doesn't end the search.
@@ -255,14 +255,20 @@ TEST_CASE("updates: every site asked once, a failed one doesn't stop the others"
 
 TEST_CASE("updates: GitHub's latest release comes with its series (Bun's minor)") {
     FakeTransport http;
-    http.serve("https://api.github.com/repos/oven-sh/bun/releases/latest",
-               {200, R"({"tag_name":"bun-v1.4.5","prerelease":false,"draft":false})"});
+    // Bun: each series' newest stable release (D40: every platform needs the
+    // series Windows lists).
+    http.serve("https://api.github.com/repos/oven-sh/bun/releases?per_page=100",
+               {200, R"([{"tag_name":"bun-v1.4.6","prerelease":true,"draft":false},
+                         {"tag_name":"bun-v1.4.5","prerelease":false,"draft":false},
+                         {"tag_name":"bun-v1.3.15","prerelease":false,"draft":false},
+                         {"tag_name":"bun-v1.3.14","prerelease":false,"draft":false},
+                         {"tag_name":"v1.9.9","prerelease":false,"draft":false}])"});
     http.serve("https://api.github.com/repos/axllent/mailpit/releases/latest",
                {200, R"({"tag_name":"v1.34.0","prerelease":false,"draft":false})"});
     http.serve("https://api.github.com/repos/vrana/adminer/releases/latest",
                {200, R"({"tag_name":"v5.4.1","prerelease":false,"draft":false})"});
     const auto found = find_updates(http, {{"bun", {"1.3.14"}}, {"mailpit", {"1.33.0"}}, {"adminer", {"5.4.0"}}});
-    CHECK(found.at("bun").versions == V{{"1.4", "1.4.5"}});
+    CHECK(found.at("bun").versions == V{{"1.3", "1.3.15"}, {"1.4", "1.4.5"}});
     CHECK(found.at("mailpit").versions == V{{"", "1.34.0"}});
     CHECK(found.at("adminer").versions == V{{"", "5.4.1"}});  // one version kept, like phpMyAdmin (D35)
 }

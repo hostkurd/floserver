@@ -938,8 +938,8 @@ void Publisher::update_platform_warning() {
         for (const mt::PlatformGap& g : gaps) {
             text += L"\r\n    " + widen(g.text) + L" (" + widen(g.fix) + L")";
         }
-        text += L"\r\nCheck for updates… adds Windows files and our released Linux builds; a Linux build not "
-                L"released yet needs the floserver-runtimes workflow first.";
+        text += L"\r\nCheck for updates… adds the projects' downloads and our released Linux and macOS builds; "
+                L"a build of ours not released yet needs the floserver-runtimes workflow first.";
     }
     if (text != platform_text_) {
         platform_text_ = text;
@@ -1061,7 +1061,7 @@ void Publisher::open_updates() {
                                        : std::wstring();
         };
     }
-    // Per runtime and platform (D36.3): Linux's PHP has rows of its own.
+    // Per runtime and platform (D36.3, D40): Linux's and macOS's runtimes have rows of their own.
     std::vector<std::string> list_paths;
     list_paths.reserve(files_.size());
     for (const mt::PublishFile& f : files_) {

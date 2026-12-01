@@ -4,6 +4,7 @@
 
 #include "build.h"
 #include "templates_json.h"
+#include "updates.h"
 #include "floserver/core/encoding.h"
 #include "floserver/core/sha256.h"
 
@@ -464,19 +465,21 @@ OfficialSource official_source(std::string_view path) {
         s.kind = Kind::Sums;
         s.name = ours->asset;
         s.urls = {ours->url + ".sha256"};
-    } else if (p.runtime == "valkey" && p.platform == "linux-x64") {
+    } else if (!p.platform.empty() && p.platform != "windows-x64" && p.platform != "any" &&
+               !official_on(p.runtime, p.platform)) {
+        return s;  // Unknown: neither our own build nor a project's download FloServer lists there
+    } else if (p.runtime == "valkey") {
         // D39: each Valkey archive has its own .sha256 next to it ("<hash>  <file>").
         s.kind = Kind::Sums;
         s.urls = {"https://download.valkey.io/releases/" + p.file + ".sha256"};
-    } else if (!p.platform.empty() && p.platform != "windows-x64" && p.platform != "any") {
-        return s;  // Unknown: only our own builds and Valkey are listed for other platforms so far
     } else if (p.runtime == "php") {
         s.kind = Kind::Sums;
         s.urls = {"https://downloads.php.net/~windows/releases/sha256sum.txt",
                   "https://downloads.php.net/~windows/releases/archives/sha256sum.txt"};
     } else if (p.runtime == "mariadb") {
         s.kind = Kind::Sums;
-        s.urls = {"https://archive.mariadb.org/mariadb-" + v + "/winx64-packages/sha256sums.txt"};
+        s.urls = {"https://archive.mariadb.org/mariadb-" + v +
+                  (p.platform == "linux-x64" ? "/bintar-linux-systemd-x86_64" : "/winx64-packages") + "/sha256sums.txt"};
     } else if (p.runtime == "node") {
         s.kind = Kind::Sums;
         s.urls = {"https://nodejs.org/dist/v" + v + "/SHASUMS256.txt"};
@@ -537,7 +540,8 @@ OfficialSource official_source(std::string_view path) {
     } else if (p.runtime == "deno") {
         // Each download has its own checksum file next to it.
         s.kind = Kind::Sums;
-        s.powershell_print = true;  // the file is a Get-FileHash print, not "<hash>  <file>"
+        // Windows': a Get-FileHash print; Linux and macOS: "<hash>  <file>".
+        s.powershell_print = p.platform == "windows-x64";
         s.urls = {"https://github.com/denoland/deno/releases/download/v" + v + "/" + p.file + ".sha256sum"};
     } else if (p.runtime == "postgresql") {
         // D29: EDB's binaries zip without pgAdmin 4, StackBuilder and the docs

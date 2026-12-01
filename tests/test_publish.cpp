@@ -354,8 +354,9 @@ TEST_CASE("publisher: Mailpit is compared with its GitHub download and listed fo
     CHECK_FALSE(describe_cdn_path("mailpit/1.33.0/mailpit-windows-arm64.zip").listable);
     CHECK(describe_cdn_path("mailpit/1.33.0/mailpit-windows-arm64.zip").problem.find("another build") !=
           std::string::npos);
-    CHECK(describe_cdn_path("mailpit/1.33.0/mailpit-linux-amd64.tar.gz").problem.find("not listed") !=
+    CHECK(describe_cdn_path("mailpit/1.33.0/mailpit-linux-arm64.tar.gz").problem.find("not listed") !=
           std::string::npos);
+    CHECK(describe_cdn_path("mailpit/1.33.0/mailpit-linux-amd64.tar.gz").platform == "linux-x64");  // D40
     CHECK_FALSE(describe_cdn_path("mailpit/1.33.1/mailpit-windows-amd64.exe").listable);
 
     cdn.files.push_back(f);
@@ -544,7 +545,7 @@ TEST_CASE("publisher: Bun's regular and baseline builds are both listed, checked
     CHECK(describe_cdn_path(regular).variant.empty());
     CHECK(describe_cdn_path(baseline).listable);
     CHECK(describe_cdn_path(baseline).variant == "baseline");
-    for (const char* other : {"bun-linux-x64.zip", "bun-darwin-aarch64.zip", "bun-windows-aarch64.zip",
+    for (const char* other : {"bun-linux-aarch64.zip", "bun-darwin-x64.zip", "bun-windows-aarch64.zip",
                               "bun-windows-x64-profile.zip", "bun-windows-x64-baseline-profile.zip",
                               "bun-freebsd-x64.zip", "bun-linux-x64-android.zip"}) {
         const CdnPath p = describe_cdn_path(std::string("bun/1.3.14/") + other);
@@ -620,7 +621,7 @@ TEST_CASE("publisher: Deno is checked against its own .sha256sum, as PowerShell 
     cdn.http.serve(kTestCdn + "/" + path, {200, body});
 
     CHECK(describe_cdn_path(path).listable);
-    for (const char* other : {"deno-aarch64-apple-darwin.zip", "deno-x86_64-unknown-linux-gnu.zip",
+    for (const char* other : {"deno-x86_64-apple-darwin.zip", "deno-aarch64-unknown-linux-gnu.zip",
                               "denort-x86_64-pc-windows-msvc.zip"}) {
         const CdnPath p = describe_cdn_path(std::string("deno/2.9.8/") + other);
         CHECK_FALSE(p.listable);

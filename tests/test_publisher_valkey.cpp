@@ -116,8 +116,9 @@ TEST_CASE("publisher valkey: asked for in every list, from its own releases") {
     CHECK(l.at("valkey@linux-x64").empty());
     CHECK_FALSE(l.contains("valkey"));
     CHECK(listed_from_paths({std::string(kPath)}).at("valkey@linux-x64") == std::vector<std::string>{"9.2.1"});
-    CHECK(official_off_windows("valkey"));
-    CHECK_FALSE(official_off_windows("php"));
+    CHECK(official_on("valkey", "linux-x64"));
+    CHECK(ours_on("valkey", "macos-arm64"));
+    CHECK_FALSE(official_on("php", "linux-x64"));
     CHECK(runtimes_to_ask({{"valkey@linux-x64", {}}}) == 1);
 
     FakeTransport http;
