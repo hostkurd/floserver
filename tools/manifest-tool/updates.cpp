@@ -809,24 +809,21 @@ std::optional<std::string> our_releases_text(core::HttpTransport& http, const st
     return all.dump();
 }
 
-std::vector<UpstreamVersion> parse_github_releases(std::string_view text, std::string_view tag_prefix,
-                                                   std::string_view runtime) {
+std::vector<UpstreamVersion> parse_release_tags(std::string_view text, std::string_view tag_prefix,
+                                                std::string_view runtime, const std::string& latest) {
     const auto doc = parse_json(text);
-    std::vector<std::string> versions;
-    if (doc && doc->is_array()) {
+    const auto top = Version::parse(latest);
+    std::vector<std::string> versions{latest};
+    if (doc && doc->is_array() && top) {
+        // The prefixes ("bun-v", "") have no regex characters.
+        const std::regex re("refs/tags/" + std::string(tag_prefix) + R"((\d{1,4}\.\d{1,4}\.\d{1,4}))");
         for (const json& r : *doc) {
-            if (!r.is_object()) {
-                continue;
-            }
-            const auto flag = [&r](const char* key) {
-                return r.contains(key) && r.at(key).is_boolean() && r.at(key).get<bool>();
-            };
-            std::string tag = text_of(r, "tag_name");
-            static const std::regex re(R"(\d{1,4}\.\d{1,4}\.\d{1,4})");
-            if (!flag("prerelease") && !flag("draft") && tag.starts_with(tag_prefix)) {
-                tag.erase(0, tag_prefix.size());
-                if (std::regex_match(tag, re)) {
-                    versions.push_back(tag);
+            std::smatch m;
+            const std::string ref = r.is_object() ? text_of(r, "ref") : std::string();
+            if (std::regex_match(ref, m, re)) {
+                // Never past the latest release: a tag can come before its build.
+                if (const auto v = Version::parse(m[1].str()); v && !(*top < *v)) {
+                    versions.push_back(m[1].str());
                 }
             }
         }
@@ -939,9 +936,20 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
             a.problem = "FloServer doesn't list " + k.runtime + " for " + k.platform;
             read = false;
         } else if (name == "valkey") {
-            // D39: Valkey's own releases (stable tags only); its archives are
-            // on download.valkey.io, fetched by plan_fetch.
-            via("https://api.github.com/repos/valkey-io/valkey/releases?per_page=100", parse_valkey_releases);
+            // D39: Valkey's latest release, then each older series' newest
+            // tag up to it (release candidates never: "9.3.0-rc1" isn't x.y.z).
+            // Its archives are on download.valkey.io, fetched by plan_fetch.
+            if (const auto latest = get(a, "https://api.github.com/repos/valkey-io/valkey/releases/latest")) {
+                if (const auto newest = parse_github_latest(*latest, "")) {
+                    got = one("valkey", newest);
+                    std::string error;
+                    if (const auto tags = fetch(std::string(kValkeyTags), error)) {
+                        got = parse_release_tags(*tags, "", "valkey", *newest);
+                    }
+                }
+            } else {
+                read = false;
+            }
         } else if (name == "php") {
             via("https://downloads.php.net/~windows/releases/sha256sum.txt", parse_php_sums);
         } else if (name == "node") {
@@ -1019,8 +1027,20 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                     return v ? std::vector<UpstreamVersion>{{channel, *v}} : std::vector<UpstreamVersion>{};
                 });
         } else if (name == "bun") {
-            via("https://api.github.com/repos/oven-sh/bun/releases?per_page=100",
-                [](std::string_view t) { return parse_github_releases(t, "bun-v", "bun"); });
+            // The latest release, then each older series' newest tag up to it
+            // (Bun 1.3 beside 1.4). Not the releases list: 100 of Bun's long
+            // release notes is more than GitHub answers in one piece.
+            if (const auto latest = get(a, "https://api.github.com/repos/oven-sh/bun/releases/latest")) {
+                if (const auto newest = parse_github_latest(*latest, "bun-v")) {
+                    got = one("bun", newest);
+                    std::string error;
+                    if (const auto tags = fetch(std::string(kBunTags), error)) {
+                        got = parse_release_tags(*tags, "bun-v", "bun", *newest);
+                    }  // without the tags: the latest alone, as before
+                }
+            } else {
+                read = false;
+            }
         } else if (name == "mariadb") {
             if (const auto majors = get(a, "https://downloads.mariadb.org/rest-api/mariadb/")) {
                 for (const std::string& series : parse_mariadb_majors(*majors)) {
