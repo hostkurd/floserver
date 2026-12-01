@@ -76,10 +76,14 @@ struct FinderAnswer {
 inline constexpr std::string_view kOurReleases = "https://api.github.com/repos/hostkurd/floserver-runtimes/releases?per_page=100";
 [[nodiscard]] std::optional<std::string> our_releases_text(core::HttpTransport& http, const std::atomic<bool>* cancel,
                                                            std::string& error);
-// The newest stable version of each series from a GitHub releases list
-// whose tags are <prefix><x.y.z> (Bun's "bun-v1.4.5").
-[[nodiscard]] std::vector<UpstreamVersion> parse_github_releases(std::string_view json, std::string_view tag_prefix,
-                                                                 std::string_view runtime);
+// Every x.y.z in `refs/tags/<prefix><x.y.z>` refs (git/matching-refs).
+[[nodiscard]] std::vector<std::string> tag_versions(std::string_view json, std::string_view tag_prefix);
+// The newest version of each series from `refs/tags/<prefix><x.y.z>` refs
+// (git/matching-refs), never past `latest` (the highest tag with a stable
+// release, always in it; "" for no limit). Bun's "bun-v1.3.14", Valkey's
+// "9.1.4"; release candidates and other names never.
+[[nodiscard]] std::vector<UpstreamVersion> parse_release_tags(std::string_view json, std::string_view tag_prefix,
+                                                              std::string_view runtime, const std::string& latest);
 // "zip", "tar.gz" or "tar.xz", by a file's name.
 [[nodiscard]] std::string archive_kind(std::string_view file);
 // The HTTP status of `url`, or -1 when it answers 200 with something that

@@ -203,7 +203,7 @@ TEST_CASE("updates: every site asked once, a failed one doesn't stop the others"
     http.serve("https://downloads.mariadb.org/rest-api/mariadb/11.8/latest/", {200, R"({"releases":{"11.8.10":{}}})"});
     http.serve("https://downloads.mariadb.org/rest-api/mariadb/11.4/latest/", {200, R"({"releases":{"11.4.14":{}}})"});
     http.serve("https://api.github.com/repos/axllent/mailpit/releases/latest", {200, "<html>not json</html>"});
-    http.serve("https://api.github.com/repos/oven-sh/bun/releases?per_page=100", {403, "{}"});
+    http.serve("https://api.github.com/repos/oven-sh/bun/git/matching-refs/tags/bun-v?per_page=100", {403, "{}"});
     // MySQL: the next patches' zips on Oracle's download server, until one isn't there.
     // MySQL: the next patches' zips on Oracle's download server; 8.4.14 has
     // already moved to its archive, so a gap doesn't end the search.
@@ -255,22 +255,77 @@ TEST_CASE("updates: every site asked once, a failed one doesn't stop the others"
 
 TEST_CASE("updates: GitHub's latest release comes with its series (Bun's minor)") {
     FakeTransport http;
-    // Bun: each series' newest stable release (D40: every platform needs the
-    // series Windows lists).
-    http.serve("https://api.github.com/repos/oven-sh/bun/releases?per_page=100",
-               {200, R"([{"tag_name":"bun-v1.4.6","prerelease":true,"draft":false},
-                         {"tag_name":"bun-v1.4.5","prerelease":false,"draft":false},
-                         {"tag_name":"bun-v1.3.15","prerelease":false,"draft":false},
-                         {"tag_name":"bun-v1.3.14","prerelease":false,"draft":false},
-                         {"tag_name":"v1.9.9","prerelease":false,"draft":false}])"});
+    // Bun: each series' newest tag, up to the highest tag with a stable
+    // release (D40: every platform needs the series Windows lists).
+    http.serve("https://api.github.com/repos/oven-sh/bun/git/matching-refs/tags/bun-v?per_page=100",
+               {200, R"([{"ref":"refs/tags/bun-v1.3.14"},{"ref":"refs/tags/bun-v1.3.15"},
+                         {"ref":"refs/tags/bun-v1.4.5"},{"ref":"refs/tags/bun-v1.4.6"},
+                         {"ref":"refs/tags/bun-v1.2.23"},{"ref":"refs/tags/canary"}])"});
+    http.serve("https://api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.6", {404, ""});
+    http.serve("https://api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.5",
+               {200, R"({"tag_name":"bun-v1.4.5","prerelease":false,"draft":false})"});
     http.serve("https://api.github.com/repos/axllent/mailpit/releases/latest",
                {200, R"({"tag_name":"v1.34.0","prerelease":false,"draft":false})"});
     http.serve("https://api.github.com/repos/vrana/adminer/releases/latest",
                {200, R"({"tag_name":"v5.4.1","prerelease":false,"draft":false})"});
     const auto found = find_updates(http, {{"bun", {"1.3.14"}}, {"mailpit", {"1.33.0"}}, {"adminer", {"5.4.0"}}});
-    CHECK(found.at("bun").versions == V{{"1.3", "1.3.15"}, {"1.4", "1.4.5"}});
+    // 1.4.6 is tagged but not released yet: not offered.
+    CHECK(found.at("bun").versions == V{{"1.2", "1.2.23"}, {"1.3", "1.3.15"}, {"1.4", "1.4.5"}});
     CHECK(found.at("mailpit").versions == V{{"", "1.34.0"}});
     CHECK(found.at("adminer").versions == V{{"", "5.4.1"}});  // one version kept, like phpMyAdmin (D35)
+}
+
+TEST_CASE("updates: Bun's and Valkey's tags or releases that can't be read say so") {
+    FakeTransport http;
+    const std::string tags = "https://api.github.com/repos/oven-sh/bun/git/matching-refs/tags/bun-v?per_page=100";
+    SUBCASE("tags") {
+        http.serve(tags, {502, ""});
+        const auto found = find_updates(http, {{"bun", {"1.3.14", "1.4.4"}}, {"bun@linux-x64", {}}});
+        CHECK(found.at("bun").problem == tags + ": HTTP 502");
+        CHECK(found.at("bun@linux-x64").problem == tags + ": HTTP 502");
+        CHECK(http.requests(tags) == 1);  // asked once for both
+    }
+    SUBCASE("no tag with a stable release") {
+        http.serve(tags, {200, R"([{"ref":"refs/tags/bun-v1.4.6"}])"});
+        http.serve("https://api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.6",
+                   {200, R"({"tag_name":"bun-v1.4.6","prerelease":true,"draft":false})"});
+        const auto found = find_updates(http, {{"bun", {"1.4.4"}}});
+        CHECK(found.at("bun").problem.find("none of its newest tags has a stable release yet") != std::string::npos);
+    }
+    SUBCASE("a release that can't be read isn't skipped") {
+        http.serve(tags, {200, R"([{"ref":"refs/tags/bun-v1.4.6"},{"ref":"refs/tags/bun-v1.4.5"}])"});
+        http.serve("https://api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.6", {500, ""});
+        const auto found = find_updates(http, {{"bun", {"1.4.4"}}});
+        CHECK(found.at("bun").problem.find("bun-v1.4.6: HTTP 500") != std::string::npos);
+    }
+    SUBCASE("more than 100 tags: the next page too") {
+        std::string page1 = "[";
+        for (int i = 0; i < 100; ++i) {
+            page1 += std::string(i == 0 ? "" : ",") + R"({"ref":"refs/tags/bun-v0.1.)" + std::to_string(i) + R"("})";
+        }
+        page1 += "]";
+        http.serve(tags, {200, page1});
+        http.serve(tags + "&page=2", {200, R"([{"ref":"refs/tags/bun-v1.4.5"}])"});
+        http.serve("https://api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.5",
+                   {200, R"({"tag_name":"bun-v1.4.5","prerelease":false,"draft":false})"});
+        const auto found = find_updates(http, {{"bun", {"1.4.4"}}});
+        CHECK(found.at("bun").problem.empty());
+        CHECK(found.at("bun").versions == V{{"0.1", "0.1.99"}, {"1.4", "1.4.5"}});
+    }
+    SUBCASE("not paged: the same answer again ends it") {
+        std::string full = "[";
+        for (int i = 0; i < 100; ++i) {
+            full += std::string(i == 0 ? "" : ",") + R"({"ref":"refs/tags/bun-v1.4.)" + std::to_string(i) + R"("})";
+        }
+        full += "]";
+        http.serve(tags, {200, full});
+        http.serve(tags + "&page=2", {200, full});
+        http.serve("https://api.github.com/repos/oven-sh/bun/releases/tags/bun-v1.4.99",
+                   {200, R"({"tag_name":"bun-v1.4.99","prerelease":false,"draft":false})"});
+        const auto found = find_updates(http, {{"bun", {"1.4.4"}}});
+        CHECK(found.at("bun").versions == V{{"1.4", "1.4.99"}});
+        CHECK(http.requests(tags + "&page=3") == 0);
+    }
 }
 
 TEST_CASE("updates: a version another platform doesn't have yet is noted, still offered (D37.9)") {

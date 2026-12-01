@@ -19,7 +19,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr std::string_view kValkeyReleases = "https://api.github.com/repos/valkey-io/valkey/releases?per_page=100";
 constexpr std::string_view kPath = "valkey/9.2.1/valkey-9.2.1-jammy-x86_64.tar.gz";
 
 std::string release(const std::string& tag, bool prerelease = false, bool draft = false) {
@@ -121,13 +120,26 @@ TEST_CASE("publisher valkey: asked for in every list, from its own releases") {
     CHECK_FALSE(official_on("php", "linux-x64"));
     CHECK(runtimes_to_ask({{"valkey@linux-x64", {}}}) == 1);
 
+    // Each series' newest tag, up to the highest tag with a stable release
+    // (9.2.2 is tagged, not released yet): never a release candidate. Older
+    // lines released after newer ones don't matter (GitHub's "latest").
     FakeTransport http;
-    http.serve(std::string(kValkeyReleases), {200, releases_json()});
+    const std::string tags = "https://api.github.com/repos/valkey-io/valkey/git/matching-refs/tags/?per_page=100";
+    http.serve(tags, {200, R"([{"ref":"refs/tags/9.2.1"},{"ref":"refs/tags/9.2.0"},
+        {"ref":"refs/tags/9.3.0-rc1"},{"ref":"refs/tags/9.2.2"},{"ref":"refs/tags/9.1.4"},{"ref":"refs/tags/9.0.8"},
+        {"ref":"refs/tags/8.1.12"},{"ref":"refs/tags/7.2.16"},{"ref":"refs/tags/v9.9.9"}])"});
+    http.serve("https://api.github.com/repos/valkey-io/valkey/releases/tags/9.2.2", {404, ""});
+    http.serve("https://api.github.com/repos/valkey-io/valkey/releases/tags/9.2.1",
+               {200, R"({"tag_name":"9.2.1","prerelease":false,"draft":false})"});
     const auto answer = find_updates(http, {{"valkey@linux-x64", {}}}, nullptr, {}, "");
     REQUIRE(answer.contains("valkey@linux-x64"));
     CHECK(answer.at("valkey@linux-x64").problem.empty());
-    CHECK(answer.at("valkey@linux-x64").source == kValkeyReleases);
-    CHECK(answer.at("valkey@linux-x64").versions.size() == 5);
+    std::map<std::string, std::string> by;
+    for (const UpstreamVersion& u : answer.at("valkey@linux-x64").versions) {
+        by[u.series] = u.version;
+    }
+    CHECK(by == std::map<std::string, std::string>{
+                    {"9.2", "9.2.1"}, {"9.1", "9.1.4"}, {"9.0", "9.0.8"}, {"8.1", "8.1.12"}, {"7.2", "7.2.16"}});
 }
 
 TEST_CASE("publisher valkey: 9.2 first, then patches and only newer series") {
