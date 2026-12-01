@@ -809,24 +809,36 @@ std::optional<std::string> our_releases_text(core::HttpTransport& http, const st
     return all.dump();
 }
 
-std::vector<UpstreamVersion> parse_release_tags(std::string_view text, std::string_view tag_prefix,
-                                                std::string_view runtime, const std::string& latest) {
+std::vector<std::string> tag_versions(std::string_view text, std::string_view tag_prefix) {
     const auto doc = parse_json(text);
-    const auto top = Version::parse(latest);
-    std::vector<std::string> versions{latest};
-    if (doc && doc->is_array() && top) {
+    std::vector<std::string> out;
+    if (doc && doc->is_array()) {
         // The prefixes ("bun-v", "") have no regex characters.
         const std::regex re("refs/tags/" + std::string(tag_prefix) + R"((\d{1,4}\.\d{1,4}\.\d{1,4}))");
         for (const json& r : *doc) {
             std::smatch m;
             const std::string ref = r.is_object() ? text_of(r, "ref") : std::string();
-            if (std::regex_match(ref, m, re)) {
-                // Never past the latest release: a tag can come before its build.
-                if (const auto v = Version::parse(m[1].str()); v && !(*top < *v)) {
-                    versions.push_back(m[1].str());
-                }
+            if (std::regex_match(ref, m, re) && Version::parse(m[1].str())) {
+                out.push_back(m[1].str());
             }
         }
+    }
+    return out;
+}
+
+std::vector<UpstreamVersion> parse_release_tags(std::string_view text, std::string_view tag_prefix,
+                                                std::string_view runtime, const std::string& latest) {
+    const auto top = Version::parse(latest);
+    std::vector<std::string> versions;
+    for (std::string& v : tag_versions(text, tag_prefix)) {
+        // Never past the highest released tag: a tag can come before its build.
+        const auto parsed = Version::parse(v);
+        if (parsed && (!top || !(*top < *parsed))) {
+            versions.push_back(std::move(v));
+        }
+    }
+    if (top) {
+        versions.push_back(latest);
     }
     return newest_by_series(runtime, versions);
 }
@@ -895,6 +907,77 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
     const auto one = [](std::string_view runtime, std::optional<std::string> v) {
         return v ? std::vector<UpstreamVersion>{{update_series(runtime, *v), *v}} : std::vector<UpstreamVersion>{};
     };
+    // Bun and Valkey (D40): each series' newest from the project's tags,
+    // never past the highest tag that has a stable release. Not the list of
+    // 100 releases (their long notes: GitHub didn't answer it in one piece,
+    // WinHTTP 12152), nor "latest" (GitHub's badge goes by date, and Valkey
+    // releases older lines after newer ones).
+    const auto from_tags = [&](FinderAnswer& a, const std::string& repo, const std::string& prefix,
+                               std::string_view rt) -> std::optional<std::vector<UpstreamVersion>> {
+        json all = json::array();
+        std::string previous;
+        for (int page = 1; page <= 5; ++page) {
+            std::string url = "https://api.github.com/repos/";
+            url += repo;
+            url += "/git/matching-refs/tags/";
+            url += prefix;
+            url += "?per_page=100";
+            if (page > 1) {
+                url += "&page=";
+                url += std::to_string(page);
+            }
+            const auto text = get(a, url);
+            if (!text) {
+                return std::nullopt;
+            }
+            if (*text == previous) {
+                break;  // not paged: the same answer again
+            }
+            const auto doc = parse_json(*text);
+            if (!doc || !doc->is_array()) {
+                a.problem = url + ": its answer isn't a list of tags (the site may have changed)";
+                return std::nullopt;
+            }
+            for (const json& r : *doc) {
+                all.push_back(r);
+            }
+            if (doc->size() < 100) {
+                break;
+            }
+            previous = *text;
+        }
+        const std::string tags = all.dump();
+        std::vector<std::string> newest_first = tag_versions(tags, prefix);
+        std::sort(newest_first.begin(), newest_first.end(), [](const std::string& x, const std::string& y) {
+            return newer(x, y);
+        });
+        // The highest tag with a stable release (a tag can come before its
+        // build); up to 3 tried.
+        for (std::size_t i = 0; i < newest_first.size() && i < 3; ++i) {
+            std::string url = "https://api.github.com/repos/";
+            url += repo;
+            url += "/releases/tags/";
+            url += prefix;
+            url += newest_first[i];
+            std::string error;
+            const auto release = fetch(url, error);
+            if (!release) {
+                if (error == "HTTP 404") {
+                    continue;
+                }
+                a.source = url;
+                a.problem = url;
+                a.problem += ": ";
+                a.problem += error;
+                return std::nullopt;
+            }
+            if (parse_github_latest(*release, prefix) == newest_first[i]) {
+                return parse_release_tags(tags, prefix, rt, newest_first[i]);
+            }
+        }
+        a.problem = "https://github.com/" + repo + ": none of its newest tags has a stable release yet";
+        return std::nullopt;
+    };
     for (const auto& [runtime, versions] : listed) {
         if (cancel != nullptr && cancel->load()) {
             break;
@@ -936,17 +1019,10 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
             a.problem = "FloServer doesn't list " + k.runtime + " for " + k.platform;
             read = false;
         } else if (name == "valkey") {
-            // D39: Valkey's latest release, then each older series' newest
-            // tag up to it (release candidates never: "9.3.0-rc1" isn't x.y.z).
-            // Its archives are on download.valkey.io, fetched by plan_fetch.
-            if (const auto latest = get(a, "https://api.github.com/repos/valkey-io/valkey/releases/latest")) {
-                if (const auto newest = parse_github_latest(*latest, "")) {
-                    got = one("valkey", newest);
-                    std::string error;
-                    if (const auto tags = fetch(std::string(kValkeyTags), error)) {
-                        got = parse_release_tags(*tags, "", "valkey", *newest);
-                    }
-                }
+            // D39: release candidates never ("9.3.0-rc1" isn't x.y.z). Its
+            // archives are on download.valkey.io, fetched by plan_fetch.
+            if (auto v = from_tags(a, "valkey-io/valkey", "", "valkey")) {
+                got = std::move(*v);
             } else {
                 read = false;
             }
@@ -1027,17 +1103,10 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                     return v ? std::vector<UpstreamVersion>{{channel, *v}} : std::vector<UpstreamVersion>{};
                 });
         } else if (name == "bun") {
-            // The latest release, then each older series' newest tag up to it
-            // (Bun 1.3 beside 1.4). Not the releases list: 100 of Bun's long
-            // release notes is more than GitHub answers in one piece.
-            if (const auto latest = get(a, "https://api.github.com/repos/oven-sh/bun/releases/latest")) {
-                if (const auto newest = parse_github_latest(*latest, "bun-v")) {
-                    got = one("bun", newest);
-                    std::string error;
-                    if (const auto tags = fetch(std::string(kBunTags), error)) {
-                        got = parse_release_tags(*tags, "bun-v", "bun", *newest);
-                    }  // without the tags: the latest alone, as before
-                }
+            // Each series' newest: Bun 1.3 beside 1.4 (every platform needs
+            // the series Windows lists).
+            if (auto v = from_tags(a, "oven-sh/bun", "bun-v", "bun")) {
+                got = std::move(*v);
             } else {
                 read = false;
             }
