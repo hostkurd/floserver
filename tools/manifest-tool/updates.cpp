@@ -131,16 +131,28 @@ ListKey split_list_key(std::string_view key) {
     return {std::string(key.substr(0, at)), std::string(key.substr(at + 1))};
 }
 
+const PlatformRuntime* platform_runtime(std::string_view runtime, std::string_view platform) {
+    const auto it = std::find_if(kPlatformRuntimes.begin(), kPlatformRuntimes.end(), [&](const PlatformRuntime& r) {
+        return r.runtime == runtime && r.platform == platform;
+    });
+    return it == kPlatformRuntimes.end() ? nullptr : &*it;
+}
+
 bool listed_on(std::string_view runtime, std::string_view platform) {
-    return platform == "linux-x64" && (runtime == "php" || runtime == "nginx");
+    return platform_runtime(runtime, platform) != nullptr;
+}
+
+bool ours_on(std::string_view runtime, std::string_view platform) {
+    const PlatformRuntime* r = platform_runtime(runtime, platform);
+    return r != nullptr && r->source == PlatformSource::Ours;
+}
+
+bool official_on(std::string_view runtime, std::string_view platform) {
+    const PlatformRuntime* r = platform_runtime(runtime, platform);
+    return r != nullptr && r->source == PlatformSource::Official;
 }
 
 bool one_series_at_a_time(std::string_view runtime) { return runtime == "valkey"; }
-
-bool official_off_windows(std::string_view runtime) {
-    return std::any_of(kOffWindowsOnly.begin(), kOffWindowsOnly.end(),
-                       [runtime](const OffWindowsRuntime& r) { return r.runtime == runtime; });
-}
 
 ListedBuilds listed_builds_from_paths(const std::vector<std::string>& paths) {
     ListedBuilds out;
@@ -175,15 +187,10 @@ std::map<std::string, std::vector<std::string>> listed_from_paths(const std::vec
             windows.push_back(key);
         }
     }
-    for (const std::string& runtime : windows) {
-        for (const std::string_view platform : kOtherPlatforms) {
-            if (listed_on(runtime, platform)) {
-                (void)listed[list_key(runtime, platform)];
-            }
+    for (const PlatformRuntime& r : kPlatformRuntimes) {
+        if (r.always || std::find(windows.begin(), windows.end(), r.runtime) != windows.end()) {
+            (void)listed[list_key(r.runtime, r.platform)];
         }
-    }
-    for (const OffWindowsRuntime& r : kOffWindowsOnly) {
-        (void)listed[list_key(r.runtime, r.platform)];
     }
     return listed;
 }
@@ -583,6 +590,9 @@ std::vector<UpdateRow> compare_updates(const std::map<std::string, std::vector<s
             listed_series.push_back(s);
         }
         const auto f = found.find(runtime);
+        if (f != found.end() && f->second.not_yet) {
+            continue;  // D40: not built for this platform yet, and not listed
+        }
         if (f == found.end() || !f->second.problem.empty()) {
             UpdateRow row;
             row.runtime = runtime;
@@ -727,19 +737,48 @@ std::optional<std::string> ask(core::HttpTransport& http, const std::string& url
 // Whether a file is there: its first bytes are asked for and the rest left.
 // The HTTP status, or 0 when nothing answered.
 // `zip`: its first bytes are a zip's ("PK\3\4"), not a page it was sent to.
-int exists(core::HttpTransport& http, const std::string& url, const std::atomic<bool>* cancel, bool& zip) {
+}  // namespace
+
+// "zip", "tar.gz", "tar.xz" by the file's name.
+std::string archive_kind(std::string_view file) {
+    return file.ends_with(".zip") ? "zip" : file.ends_with(".tar.xz") ? "tar.xz" : "tar.gz";
+}
+
+// The HTTP status of `url`, or -1 when it answers 200 with something that
+// isn't a `kind` archive (an error page).
+int archive_exists(core::HttpTransport& http, const std::string& url, const std::atomic<bool>* cancel,
+                   const std::string& kind) {
     core::HttpLimits limits;
     limits.max_time = std::chrono::seconds{30};
     limits.cancel = cancel;
-    zip = false;
-    const core::HttpReply reply = http.get(url, limits, [&zip](std::span<const std::uint8_t> chunk) {
-        zip = chunk.size() >= 4 && chunk[0] == 'P' && chunk[1] == 'K' && chunk[2] == 3 && chunk[3] == 4;
+    bool right = false;
+    const core::HttpReply reply = http.get(url, limits, [&](std::span<const std::uint8_t> chunk) {
+        const auto starts = [&chunk](std::initializer_list<std::uint8_t> magic) {
+            return chunk.size() >= magic.size() && std::equal(magic.begin(), magic.end(), chunk.begin());
+        };
+        right = kind == "zip"      ? starts({'P', 'K', 3, 4})
+                : kind == "tar.xz" ? starts({0xFD, '7', 'z', 'X', 'Z', 0})
+                                   : starts({0x1F, 0x8B});
         return false;
     });
-    return reply.status;
+    return reply.status == 200 && !right ? -1 : reply.status;
 }
 
-}  // namespace
+// D28, D40: Oracle's names for a MySQL 8.4 version on a platform ("" is
+// Windows). macOS's carries the macOS it's built on, newest first.
+std::vector<std::string> mysql_files(const std::string& v, std::string_view platform) {
+    if (platform == "linux-x64") {
+        return {"mysql-" + v + "-linux-glibc2.28-x86_64-minimal.tar.xz"};
+    }
+    if (platform == "macos-arm64") {
+        std::vector<std::string> out;
+        for (int mac = 17; mac >= 14; --mac) {
+            out.push_back("mysql-" + v + "-macos" + std::to_string(mac) + "-arm64.tar.gz");
+        }
+        return out;
+    }
+    return {"mysql-" + v + "-winx64.zip"};
+}
 
 std::size_t runtimes_to_ask(const std::map<std::string, std::vector<std::string>>& listed) {
     return static_cast<std::size_t>(std::count_if(listed.begin(), listed.end(), [](const auto& entry) {
@@ -792,43 +831,57 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                 read = false;
             }
         };
-        if (split_list_key(runtime).runtime == "valkey") {
-            // D39: Valkey's own releases (stable tags only); its archives are
-            // on download.valkey.io, fetched by plan_fetch.
-            via("https://api.github.com/repos/valkey-io/valkey/releases?per_page=100", parse_valkey_releases);
-        } else if (const ListKey k = split_list_key(runtime); !k.platform.empty()) {
+        // Linux and macOS: FloServer's own builds, or the project's downloads,
+        // whose versions are the same as Windows' (one finder for both).
+        const ListKey k = split_list_key(runtime);
+        const std::string& name = k.platform.empty() ? runtime : k.runtime;
+        if (!k.platform.empty() && ours_on(k.runtime, k.platform)) {
             // D36.3: FloServer's own builds, from its runtimes repository.
             via("https://api.github.com/repos/" + std::string(kRuntimesRepo) + "/releases?per_page=100",
                 [&](std::string_view t) { return parse_our_releases(t, k.runtime, k.platform); });
             if (read && got.empty()) {
-                a.problem = std::string(kRuntimesRepo) + " has no " + k.platform + " build of " + k.runtime +
-                            " yet: run its workflow there first";
+                if (versions.empty()) {
+                    a.not_yet = true;  // D40: not built yet and not listed: no row
+                } else {
+                    a.problem = std::string(kRuntimesRepo) + " has no " + k.platform + " build of " + k.runtime +
+                                " yet: run its workflow there first";
+                }
                 read = false;
             }
-        } else if (runtime == "php") {
+        } else if (!k.platform.empty() && !official_on(k.runtime, k.platform)) {
+            a.problem = "FloServer doesn't list " + k.runtime + " for " + k.platform;
+            read = false;
+        } else if (name == "valkey") {
+            // D39: Valkey's own releases (stable tags only); its archives are
+            // on download.valkey.io, fetched by plan_fetch.
+            via("https://api.github.com/repos/valkey-io/valkey/releases?per_page=100", parse_valkey_releases);
+        } else if (name == "php") {
             via("https://downloads.php.net/~windows/releases/sha256sum.txt", parse_php_sums);
-        } else if (runtime == "node") {
+        } else if (name == "node") {
             via("https://nodejs.org/dist/index.json", parse_node_index);
-        } else if (runtime == "composer") {
+        } else if (name == "composer") {
             via("https://getcomposer.org/versions", parse_composer_versions);
-        } else if (runtime == "nginx") {
+        } else if (name == "nginx") {
             via("https://nginx.org/en/download.html", parse_nginx_page);
-        } else if (runtime == "postgresql") {
+        } else if (name == "postgresql") {
             via("https://www.postgresql.org/versions.json", parse_postgres_versions);
-        } else if (runtime == "wordpress") {
+        } else if (name == "wordpress") {
             via("https://api.wordpress.org/core/stable-check/1.0/", parse_wordpress_stable_check);
-        } else if (runtime == "apache") {
+        } else if (name == "apache") {
             via("https://www.apachelounge.com/download/", parse_apachelounge_page);
-        } else if (runtime == "python") {
+        } else if (name == "python") {
             via("https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest", parse_python_release);
-        } else if (runtime == "phpmyadmin") {
+        } else if (name == "phpmyadmin") {
             via("https://www.phpmyadmin.net/home_page/version.json",
-                [&](std::string_view t) { return one(runtime, parse_phpmyadmin_version(t)); });
-        } else if (runtime == "mysql") {
+                [&](std::string_view t) { return one(name, parse_phpmyadmin_version(t)); });
+        } else if (name == "mysql") {
             // dev.mysql.com doesn't answer programs reliably: Oracle's download
-            // server is asked for the next 8.4 patches' zips instead.
+            // server is asked for the next 8.4 patches' files instead. Linux and
+            // macOS start from the Windows list's newest when they have none.
+            const std::vector<std::string>& from =
+                versions.empty() && !k.platform.empty() && listed.contains("mysql") ? listed.at("mysql") : versions;
             std::optional<Version> newest;
-            for (const std::string& v : versions) {
+            for (const std::string& v : from) {
                 const auto parsed = Version::parse(v);
                 if (parsed && parsed->parts().size() == 3 && update_series("mysql", v) == "8.4" &&
                     (!newest || *newest < *parsed)) {
@@ -842,28 +895,35 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
             } else {
                 // Every one of the next patches: an older one is moved to Oracle's
                 // archive when a newer comes out, so a gap doesn't end the search.
+                // A platform's first look checks the start version too.
                 const auto patch = newest->parts().back();
-                std::string latest = newest->to_string();
-                for (auto next = patch + 1; next <= patch + 8 && read; ++next) {
+                const bool check_start = versions.empty() && !k.platform.empty();
+                std::string latest = check_start ? std::string() : newest->to_string();
+                for (auto next = check_start ? patch : patch + 1; next <= patch + 8 && read; ++next) {
                     const std::string v = "8.4." + std::to_string(next);
-                    const std::string url = a.source + "mysql-" + v + "-winx64.zip";
-                    bool zip = false;
-                    const int status = exists(http, url, cancel, zip);
-                    if (status == 200 && zip) {
-                        latest = v;
-                    } else if (status != 404) {
-                        a.problem = url + (status == 0 ? ": no answer" : ": HTTP " + std::to_string(status) +
-                                                                            (status == 200 ? " but not a zip" : ""));
-                        read = false;
+                    for (const std::string& file : mysql_files(v, k.platform)) {
+                        const std::string url = a.source + file;
+                        const int status = archive_exists(http, url, cancel, archive_kind(file));
+                        if (status == 200) {
+                            latest = v;
+                            break;
+                        }
+                        if (status != 404) {
+                            a.problem = url + (status == 0     ? ": no answer"
+                                               : status == -1 ? ": HTTP 200 but not a " + archive_kind(file)
+                                                               : ": HTTP " + std::to_string(status));
+                            read = false;
+                            break;
+                        }
                     }
                 }
-                if (read) {
+                if (read && !latest.empty()) {
                     got.push_back({"8.4", latest});
                 }
             }
-        } else if (runtime == "php-redis") {
-            via("https://pecl.php.net/rest/r/redis/stable.txt", [&](std::string_view t) { return one(runtime, parse_pecl_stable(t)); });
-        } else if (runtime == "dotnet") {
+        } else if (name == "php-redis") {
+            via("https://pecl.php.net/rest/r/redis/stable.txt", [&](std::string_view t) { return one(name, parse_pecl_stable(t)); });
+        } else if (name == "dotnet") {
             // Garnet's runtime: the channel of the listed one ("10.0").
             const std::string channel = versions.empty() ? std::string("10.0") : update_series("dotnet", versions.front());
             via("https://builds.dotnet.microsoft.com/dotnet/release-metadata/" + channel + "/releases.json",
@@ -871,7 +931,7 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                     const auto v = parse_dotnet_releases(t);
                     return v ? std::vector<UpstreamVersion>{{channel, *v}} : std::vector<UpstreamVersion>{};
                 });
-        } else if (runtime == "mariadb") {
+        } else if (name == "mariadb") {
             if (const auto majors = get(a, "https://downloads.mariadb.org/rest-api/mariadb/")) {
                 for (const std::string& series : parse_mariadb_majors(*majors)) {
                     if (!update_series_wanted("mariadb", series, {})) {
@@ -898,12 +958,16 @@ std::map<std::string, FinderAnswer> find_updates(core::HttpTransport& http,
                 {"adminer", {"vrana/adminer", "v"}},
                 {"garnet", {"microsoft/garnet", "v"}},
             };
-            const auto g = github.find(runtime);
+            const auto g = github.find(name);
             if (g == github.end()) {
                 continue;
             }
             via("https://api.github.com/repos/" + g->second.first + "/releases/latest",
-                [&](std::string_view t) { return one(runtime, parse_github_latest(t, g->second.second)); });
+                [&](std::string_view t) { return one(name, parse_github_latest(t, g->second.second)); });
+        }
+        if (a.not_yet) {
+            out[runtime] = std::move(a);
+            continue;
         }
         if (read && got.empty() && a.problem.empty()) {
             a.problem = a.source + ": no version could be read from its answer (the site may have changed)";
@@ -983,11 +1047,11 @@ void add_platform_notes(std::vector<UpdateRow>& rows) {
             if (!note.empty()) {
                 note += "; ";
             }
-            // Windows files come from their official sites; the others are our builds.
+            // Files from a project's site may lag there; ours need a workflow run.
             note += name;
             note += ' ';
             note += r.latest;
-            if (platform.empty()) {
+            if (!ours_on(k.runtime, platform)) {
                 note += " isn't on its site yet";
             } else {
                 note += " not built yet: run the ";

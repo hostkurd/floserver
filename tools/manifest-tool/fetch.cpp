@@ -260,38 +260,43 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
                      const std::map<std::string, std::vector<std::string>>& listed, const std::atomic<bool>* cancel) {
     FetchPlan plan;
     const std::string& v = row.latest;
-    const std::string& r = row.runtime;
-    plan.title = runtime_title(r, v, "");
+    // The runtime ("node") and platform ("" for Windows, "linux-x64", …).
+    const ListKey key = split_list_key(row.runtime);
+    const std::string& r = key.runtime;
+    const std::string& platform = key.platform;
+    const bool on_linux = platform == "linux-x64";
+    const bool on_mac = platform == "macos-arm64";
+    plan.title = runtime_title(r, v, "") + (platform.empty() ? "" : " (" + platform_name(platform) + ")");
     const auto add = [&](const std::string& url, const std::string& file, FetchFile::Prepare prepare = {}) {
         plan.files.push_back({url, r + "/" + v + "/" + file, prepare});
     };
     const auto simple = [&](const std::string& base, const std::string& file) { add(base + file, file); };
     std::string error;
-    if (const ListKey key = split_list_key(row.runtime); key.runtime == "valkey") {
-        // D39: the Valkey project's own Ubuntu 22.04 x86_64 archive (Q2),
-        // checked against its .sha256 when published.
-        plan.title = runtime_title(key.runtime, v, "") + " (Linux)";
-        const std::string file = "valkey-" + v + "-jammy-x86_64.tar.gz";
-        plan.files.push_back({"https://download.valkey.io/releases/" + file, key.runtime + "/" + v + "/" + file, {}});
-        return plan;
-    }
-    if (const ListKey key = split_list_key(row.runtime); !key.platform.empty()) {
+    if (!platform.empty() && ours_on(r, platform)) {
         // D36.3: FloServer's own build, the highest build of this version
         // in its runtimes repository's releases.
-        plan.files.clear();
-        plan.title = runtime_title(key.runtime, v, "") + (key.platform.starts_with("linux-") ? " (Linux)" : " (macOS)");
         const std::string releases =
             "https://api.github.com/repos/" + std::string(kRuntimesRepo) + "/releases?per_page=100";
         if (const auto text = get_text(http, releases, cancel, error)) {
-            if (const auto found = find_our_release(*text, key.runtime, v, key.platform)) {
-                plan.files.push_back({found->url, key.runtime + "/" + v + "/" + found->file, {}});
+            if (const auto found = find_our_release(*text, r, v, platform)) {
+                add(found->url, found->file);
             } else {
-                plan.problem = std::string(kRuntimesRepo) + " has no " + key.platform + " build of " + key.runtime +
-                               " " + v + ": run its workflow there first";
+                plan.problem = std::string(kRuntimesRepo) + " has no " + platform + " build of " + r + " " + v +
+                               ": run its workflow there first";
             }
         } else {
             plan.problem = error;
         }
+        return plan;
+    }
+    if (!platform.empty() && !official_on(r, platform)) {
+        plan.problem = "FloServer doesn't list " + r + " for " + platform;
+        return plan;
+    }
+    if (r == "valkey") {
+        // D39: the Valkey project's own Ubuntu 22.04 x86_64 archive (Q2),
+        // checked against its .sha256 when published.
+        simple("https://download.valkey.io/releases/", "valkey-" + v + "-jammy-x86_64.tar.gz");
         return plan;
     }
     if (r == "php") {
@@ -319,13 +324,36 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
             plan.problem = plan.problem.empty() ? read_errors : plan.problem + " (" + read_errors + ")";
         }
     } else if (r == "mariadb") {
-        simple("https://archive.mariadb.org/mariadb-" + v + "/winx64-packages/", "mariadb-" + v + "-winx64.zip");
+        if (on_linux) {
+            simple("https://archive.mariadb.org/mariadb-" + v + "/bintar-linux-systemd-x86_64/",
+                   "mariadb-" + v + "-linux-systemd-x86_64.tar.gz");
+        } else {
+            simple("https://archive.mariadb.org/mariadb-" + v + "/winx64-packages/", "mariadb-" + v + "-winx64.zip");
+        }
     } else if (r == "node") {
-        simple("https://nodejs.org/dist/v" + v + "/", "node-v" + v + "-win-x64.zip");
+        simple("https://nodejs.org/dist/v" + v + "/", "node-v" + v +
+                                                         (on_linux ? "-linux-x64.tar.gz" : on_mac ? "-darwin-arm64.tar.gz" : "-win-x64.zip"));
     } else if (r == "composer") {
         simple("https://getcomposer.org/download/" + v + "/", "composer.phar");
     } else if (r == "mysql") {
-        simple("https://cdn.mysql.com/Downloads/MySQL-8.4/", "mysql-" + v + "-winx64.zip");
+        // macOS's name carries the macOS it was built on: the one Oracle has.
+        // Downloads/ keeps the current release; an older one is in archives/.
+        const std::vector<std::string> names = mysql_files(v, platform);
+        if (names.size() == 1) {
+            simple("https://cdn.mysql.com/Downloads/MySQL-8.4/", names.front());
+        } else {
+            for (const std::string base :
+                 {"https://cdn.mysql.com/Downloads/MySQL-8.4/", "https://cdn.mysql.com/archives/mysql-8.4/"}) {
+                for (const std::string& name : names) {
+                    if (plan.files.empty() && archive_exists(http, base + name, cancel, archive_kind(name)) == 200) {
+                        simple(base, name);
+                    }
+                }
+            }
+            if (plan.files.empty()) {
+                plan.problem = "Oracle has no macOS arm64 tar.gz of MySQL " + v;
+            }
+        }
     } else if (r == "nginx") {
         simple("https://nginx.org/download/", "nginx-" + v + ".zip");
     } else if (r == "wordpress") {
@@ -335,17 +363,25 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
     } else if (r == "adminer") {
         simple("https://github.com/vrana/adminer/releases/download/v" + v + "/", "adminer-" + v + ".php");
     } else if (r == "mailpit") {
-        simple("https://github.com/axllent/mailpit/releases/download/v" + v + "/", "mailpit-windows-amd64.zip");
+        simple("https://github.com/axllent/mailpit/releases/download/v" + v + "/",
+               on_linux ? "mailpit-linux-amd64.tar.gz" : on_mac ? "mailpit-darwin-arm64.tar.gz" : "mailpit-windows-amd64.zip");
     } else if (r == "garnet") {
         simple("https://github.com/microsoft/garnet/releases/download/v" + v + "/", "win-x64-based-readytorun.zip");
     } else if (r == "dotnet") {
         simple("https://builds.dotnet.microsoft.com/dotnet/Runtime/" + v + "/", "dotnet-runtime-" + v + "-win-x64.zip");
     } else if (r == "deno") {
-        simple("https://github.com/denoland/deno/releases/download/v" + v + "/", "deno-x86_64-pc-windows-msvc.zip");
+        simple("https://github.com/denoland/deno/releases/download/v" + v + "/",
+               on_linux ? "deno-x86_64-unknown-linux-gnu.zip" : on_mac ? "deno-aarch64-apple-darwin.zip" : "deno-x86_64-pc-windows-msvc.zip");
     } else if (r == "bun") {
-        // The regular build and the "baseline" one for CPUs without AVX2.
-        simple("https://github.com/oven-sh/bun/releases/download/bun-v" + v + "/", "bun-windows-x64.zip");
-        simple("https://github.com/oven-sh/bun/releases/download/bun-v" + v + "/", "bun-windows-x64-baseline.zip");
+        // The regular build and, on x64, the "baseline" one for CPUs without AVX2.
+        const std::string base = "https://github.com/oven-sh/bun/releases/download/bun-v" + v + "/";
+        if (on_mac) {
+            simple(base, "bun-darwin-aarch64.zip");
+        } else {
+            const std::string os = on_linux ? "linux" : "windows";
+            simple(base, "bun-" + os + "-x64.zip");
+            simple(base, "bun-" + os + "-x64-baseline.zip");
+        }
     } else if (r == "apache") {
         // Apache Lounge's name carries its build stamp and compiler.
         const std::string page = "https://www.apachelounge.com/download/";
@@ -368,8 +404,9 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
         // python-build-standalone's name has "+<date>"; the CDN's has "-<date>".
         const std::string url = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest";
         if (const auto text = get_text(http, url, cancel, error)) {
-            const std::regex re("^cpython-" + regex_escape(v) +
-                                R"(\+(\d{8})-x86_64-pc-windows-msvc-install_only_stripped\.tar\.gz$)");
+            const std::string triple = on_linux ? "x86_64-unknown-linux-gnu" : on_mac ? "aarch64-apple-darwin" : "x86_64-pc-windows-msvc";
+            const std::regex re("^cpython-" + regex_escape(v) + R"(\+(\d{8})-)" + triple +
+                                R"(-install_only_stripped\.tar\.gz$)");
             try {
                 const json doc = json::parse(*text);
                 for (const json& a : doc.at("assets")) {
@@ -383,7 +420,8 @@ FetchPlan plan_fetch(core::HttpTransport& http, const UpdateRow& row,
                     }
                 }
                 if (plan.files.empty()) {
-                    plan.problem = "python-build-standalone's latest release has no Windows x64 build of " + v;
+                    plan.problem = "python-build-standalone's latest release has no " +
+                                   (platform.empty() ? std::string("Windows x64") : platform) + " build of " + v;
                 }
             } catch (const json::exception& e) {
                 plan.problem = "python-build-standalone's latest release couldn't be read: " + std::string(e.what());

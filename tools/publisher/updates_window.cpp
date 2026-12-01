@@ -644,10 +644,10 @@ LRESULT UpdatesWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
         while (!name.empty() && name.back() == ' ') {
             name.pop_back();
         }
-        if (mt::official_off_windows(key.runtime)) {
-            name += " (" + mt::platform_name(key.platform) + ")";  // asked from its own project (D39)
-        } else if (!key.platform.empty()) {
+        if (mt::ours_on(key.runtime, key.platform)) {
             name += " (" + key.platform + ") build";  // asked from FloServer's runtimes repository
+        } else if (!key.platform.empty()) {
+            name += " (" + mt::platform_name(key.platform) + ")";  // asked from its own project
         }
         set_text(status_, (L"Asking " + widen(name) + L"'s site (" + std::to_wstring(asked_) + L" of " +
                                  std::to_wstring(std::max(to_ask_, asked_)) + L")…")

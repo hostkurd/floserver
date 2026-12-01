@@ -136,14 +136,21 @@ TEST_CASE("publisher linux: the list per runtime and platform") {
     CHECK(split_list_key("php").platform.empty());
     CHECK(update_series("php@linux-x64", "8.5.12") == "8.5");
 
-    SUBCASE("Windows only: PHP and nginx get an empty Linux key, others don't") {
+    SUBCASE("Windows only: each runtime FloServer lists elsewhere gets its empty keys (D40)") {
         const auto l = listed_from_paths({"php/8.5.12/php-8.5.12-1-nts-Win32-vs17-x64.zip", "nginx/1.30.6/nginx-1.30.6.zip",
                                           "node/24.22.1/node-v24.22.1-win-x64.zip", "composer/2.10.3/composer.phar",
                                           "app/0.9.1/FloServer-0.9.1-x64.msi"});
         CHECK(l.at("php") == std::vector<std::string>{"8.5.12"});
         CHECK(l.at("php@linux-x64").empty());
         CHECK(l.at("nginx@linux-x64").empty());
-        CHECK_FALSE(l.contains("node@linux-x64"));
+        CHECK(l.at("php@macos-arm64").empty());
+        CHECK(l.at("node@linux-x64").empty());
+        CHECK(l.at("node@macos-arm64").empty());
+        CHECK_FALSE(l.contains("composer@linux-x64"));  // one file for every platform
+        CHECK_FALSE(l.contains("mariadb@linux-x64"));   // not in this list on Windows
+        CHECK_FALSE(l.contains("garnet@linux-x64"));    // Windows only: Valkey instead
+        CHECK(l.at("valkey@linux-x64").empty());
+        CHECK(l.at("valkey@macos-arm64").empty());
         CHECK(l.at("composer") == std::vector<std::string>{"2.10.3"});
         CHECK(l.at("app") == std::vector<std::string>{"0.9.1"});
     }
@@ -348,22 +355,31 @@ TEST_CASE("publisher linux: a newer build of a listed version is offered") {
     CHECK(linux_85->detail == "build 2 (the list has build 1)");
     // Sorted: Windows' PHP rows first, then Linux's, each newest series first.
     std::vector<std::string> order;
-    order.reserve(rows.size());
+    std::vector<std::string> unanswered;
     for (const UpdateRow& r : rows) {
-        order.push_back(r.runtime + " " + r.series);
+        (r.kind == UpdateKind::Failed ? unanswered : order).push_back(r.runtime + " " + r.series);
     }
-    // Valkey (D39) is asked in every list; not answered here, it says so, last.
-    CHECK(order == std::vector<std::string>{"php 8.5", "php@linux-x64 8.5", "php@linux-x64 8.4", "valkey@linux-x64 "});
-    CHECK(rows.back().kind == UpdateKind::Failed);
-    CHECK(rows.back().title == "Valkey (Linux)");
+    CHECK(order == std::vector<std::string>{"php 8.5", "php@linux-x64 8.5", "php@linux-x64 8.4"});
+    // macOS's PHP and both Valkeys are asked in this list too (D40); not
+    // answered here, they say so, after PHP.
+    CHECK(unanswered == std::vector<std::string>{"php@macos-arm64 ", "valkey@linux-x64 ", "valkey@macos-arm64 "});
+    CHECK(rows.back().title == "Valkey (macOS)");
 }
 
-TEST_CASE("publisher linux: a key with nothing built yet says so") {
+TEST_CASE("publisher linux: a key with nothing built yet") {
     FakeTransport http;
     http.serve(std::string(kReleases), {200, "[]"});
-    const auto found = find_updates(http, {{"php@linux-x64", {}}}, nullptr, {}, "");
-    REQUIRE(found.contains("php@linux-x64"));
-    CHECK(found.at("php@linux-x64").problem.find("has no linux-x64 build of php yet") != std::string::npos);
+    // Listed but no build: says so.
+    const auto listed = find_updates(http, {{"php@linux-x64", {"8.5.12"}}}, nullptr, {}, "");
+    REQUIRE(listed.contains("php@linux-x64"));
+    CHECK(listed.at("php@linux-x64").problem.find("has no linux-x64 build of php yet") != std::string::npos);
+    // Never listed and never built (D40, PHP for macOS before its first
+    // workflow run): no row at all.
+    const std::map<std::string, std::vector<std::string>> none = {{"php@macos-arm64", {}}};
+    const auto quiet = find_updates(http, none, nullptr, {}, "");
+    REQUIRE(quiet.contains("php@macos-arm64"));
+    CHECK(quiet.at("php@macos-arm64").not_yet);
+    CHECK(compare_updates(none, quiet, {}).empty());
 }
 
 TEST_CASE("publisher linux: phpredis is planned for Windows' PHP only") {

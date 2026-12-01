@@ -35,6 +35,9 @@ struct FinderAnswer {
     std::vector<UpstreamVersion> versions;
     std::string problem;  // empty when read
     std::string source;   // the address asked (shown when it fails)
+    // D40: none of it is built for this platform yet and the list has none:
+    // no row (PHP for macOS before its first workflow run).
+    bool not_yet = false;
 };
 
 // The series a runtime's version belongs to, as D34 compares them:
@@ -69,6 +72,15 @@ struct FinderAnswer {
 // releases (a list): tags such as "9.2.1"; pre-releases, drafts and release
 // candidates are never taken.
 [[nodiscard]] std::vector<UpstreamVersion> parse_valkey_releases(std::string_view json);
+// "zip", "tar.gz" or "tar.xz", by a file's name.
+[[nodiscard]] std::string archive_kind(std::string_view file);
+// The HTTP status of `url`, or -1 when it answers 200 with something that
+// isn't a `kind` archive (an error page). Only its first bytes are read.
+[[nodiscard]] int archive_exists(core::HttpTransport& http, const std::string& url, const std::atomic<bool>* cancel,
+                                 const std::string& kind);
+// D28, D40: Oracle's names for a MySQL 8.4 version on a platform ("" is
+// Windows); macOS's carries the macOS it was built on, so there are several.
+[[nodiscard]] std::vector<std::string> mysql_files(const std::string& v, std::string_view platform);
 // python-build-standalone's latest release: the CPython versions of its
 // Windows x64 install_only_stripped builds, by series.
 [[nodiscard]] std::vector<UpstreamVersion> parse_python_release(std::string_view json);
@@ -107,27 +119,59 @@ struct ListKey {
     std::string platform;  // "" for Windows and platform-free files
 };
 [[nodiscard]] ListKey split_list_key(std::string_view key);
-// The platforms other than Windows FloServer lists runtimes for, and which
-// runtimes (FloServer's own builds so far).
-inline constexpr std::array<std::string_view, 1> kOtherPlatforms = {"linux-x64"};
-[[nodiscard]] bool listed_on(std::string_view runtime, std::string_view platform);
-// D39: a runtime FloServer offers only off Windows (Redis through Valkey on
-// Linux), from its own project's downloads rather than FloServer's builds.
-struct OffWindowsRuntime {
+// D36.3, D39, D40: the runtimes FloServer lists off Windows, and where each
+// one's files come from there: FloServer's own builds (hostkurd/
+// floserver-runtimes) or the project's own downloads.
+enum class PlatformSource { Ours, Official };
+struct PlatformRuntime {
     std::string_view runtime;
     std::string_view platform;
+    PlatformSource source;
+    bool always = false;  // asked even when the list has none of it on Windows (Valkey: Windows has Garnet)
 };
-inline constexpr std::array<OffWindowsRuntime, 1> kOffWindowsOnly = {{{"valkey", "linux-x64"}}};
-// Whether `runtime`'s files on other platforms come from its own project
-// (Valkey) rather than FloServer's runtimes repository (PHP, nginx).
-[[nodiscard]] bool official_off_windows(std::string_view runtime);
+inline constexpr std::array<std::string_view, 2> kOtherPlatforms = {"linux-x64", "macos-arm64"};
+inline constexpr std::array<PlatformRuntime, 24> kPlatformRuntimes = {{
+    // Linux x64
+    {"php", "linux-x64", PlatformSource::Ours},
+    {"nginx", "linux-x64", PlatformSource::Ours},
+    {"apache", "linux-x64", PlatformSource::Ours},
+    {"postgresql", "linux-x64", PlatformSource::Ours},
+    {"valkey", "linux-x64", PlatformSource::Official, true},
+    {"mariadb", "linux-x64", PlatformSource::Official},
+    {"mysql", "linux-x64", PlatformSource::Official},
+    {"node", "linux-x64", PlatformSource::Official},
+    {"bun", "linux-x64", PlatformSource::Official},
+    {"deno", "linux-x64", PlatformSource::Official},
+    {"python", "linux-x64", PlatformSource::Official},
+    {"mailpit", "linux-x64", PlatformSource::Official},
+    // macOS on Apple Silicon (D36.2): MariaDB and Valkey publish no macOS build.
+    {"php", "macos-arm64", PlatformSource::Ours},
+    {"nginx", "macos-arm64", PlatformSource::Ours},
+    {"apache", "macos-arm64", PlatformSource::Ours},
+    {"postgresql", "macos-arm64", PlatformSource::Ours},
+    {"mariadb", "macos-arm64", PlatformSource::Ours},
+    {"valkey", "macos-arm64", PlatformSource::Ours, true},
+    {"mysql", "macos-arm64", PlatformSource::Official},
+    {"node", "macos-arm64", PlatformSource::Official},
+    {"bun", "macos-arm64", PlatformSource::Official},
+    {"deno", "macos-arm64", PlatformSource::Official},
+    {"python", "macos-arm64", PlatformSource::Official},
+    {"mailpit", "macos-arm64", PlatformSource::Official},
+}};
+[[nodiscard]] const PlatformRuntime* platform_runtime(std::string_view runtime, std::string_view platform);
+// Whether FloServer lists `runtime` for `platform` (not Windows).
+[[nodiscard]] bool listed_on(std::string_view runtime, std::string_view platform);
+// Whether `runtime`'s files for `platform` are FloServer's own builds, or
+// the project's own downloads (Node, MySQL, Valkey on Linux, …).
+[[nodiscard]] bool ours_on(std::string_view runtime, std::string_view platform);
+[[nodiscard]] bool official_on(std::string_view runtime, std::string_view platform);
 // D39 (Q3): a runtime the list carries in one series at a time (Valkey): only
 // its newest new series is offered, and adding it takes the older one out.
 [[nodiscard]] bool one_series_at_a_time(std::string_view runtime);
 // key -> versions for the list's CDN paths (<runtime>/<version>/<file>). A
 // runtime listed for Windows that FloServer also offers on another platform
 // gets that key too, empty until its first version, so it shows as a new
-// series there; so does each of kOffWindowsOnly, listed or not.
+// series there; so does each one marked `always` (Valkey), listed or not.
 [[nodiscard]] std::map<std::string, std::vector<std::string>> listed_from_paths(const std::vector<std::string>& paths);
 // key -> version -> build, for FloServer's own builds in the list.
 using ListedBuilds = std::map<std::string, std::map<std::string, int>>;

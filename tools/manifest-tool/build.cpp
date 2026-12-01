@@ -1,5 +1,7 @@
 #include "build.h"
 
+#include "updates.h"
+
 #include "floserver/core/encoding.h"
 #include "floserver/core/garnet.h"
 #include "floserver/core/manifest.h"
@@ -38,10 +40,11 @@ struct CatalogEntry {
     std::string_view upstream;
 };
 
-// The runtimes FloServer knows: Windows x64 (1.0), and the Linux ones at
-// the end: FloServer's own builds (D36.3), then Valkey's official one
-// (D39). Add a row here before publishing a new kind of runtime.
-constexpr std::array<CatalogEntry, 22> kCatalog = {{
+// The runtimes FloServer knows: Windows x64 (1.0), then Linux x64 and macOS
+// arm64 (D36.3, D39, D40): FloServer's own builds or the projects' own
+// downloads, as updates.h's kPlatformRuntimes says. Add a row here before
+// publishing a new kind of runtime.
+constexpr std::array<CatalogEntry, 44> kCatalog = {{
     {"php", R"(php-{v}(-\d+)?-Win32-vs1[67]-x64\.zip)", "PHP-3.01", "windows-x64", "nts", R"(php-{v}(-\d+)?-nts-Win32-vs1[67]-x64\.zip)",
      "https://downloads.php.net/~windows/releases/archives/{file}"},
     {"mariadb", "", "GPL-2.0", "windows-x64", "", R"(mariadb-{v}-winx64\.zip)",
@@ -111,6 +114,46 @@ constexpr std::array<CatalogEntry, 22> kCatalog = {{
     // listed. Linux only: Windows keeps Garnet.
     {"valkey", R"(valkey-{v}-(noble-x86_64|(jammy|noble)-arm64)\.tar\.gz)", "BSD-3-Clause", "linux-x64", "",
      R"(valkey-{v}-jammy-x86_64\.tar\.gz)", "https://download.valkey.io/releases/{file}"},
+    // D40: the rest of Linux. FloServer's own builds (as PHP's above)...
+    {"apache", "", "Apache-2.0", "linux-x64", "", R"(apache-{v}-[1-9]\d{0,4}-linux-x64\.tar\.gz)", ""},
+    {"postgresql", "", "PostgreSQL", "linux-x64", "", R"(postgresql-{v}-[1-9]\d{0,4}-linux-x64\.tar\.gz)", ""},
+    // ...and the projects' own downloads, checked as on Windows. MySQL's
+    // "minimal" build is its stripped one, without debug binaries.
+    {"mariadb", "", "GPL-2.0", "linux-x64", "", R"(mariadb-{v}-linux-systemd-x86_64\.tar\.gz)",
+     "https://archive.mariadb.org/mariadb-{v}/bintar-linux-systemd-x86_64/{file}"},
+    {"mysql", "", "GPL-2.0", "linux-x64", "", R"(mysql-{v}-linux-glibc2\.28-x86_64-minimal\.tar\.xz)",
+     "https://cdn.mysql.com/Downloads/MySQL-8.4/{file}"},
+    {"node", "", "MIT", "linux-x64", "", R"(node-v{v}-linux-x64\.tar\.gz)", "https://nodejs.org/dist/v{v}/{file}"},
+    {"bun", "", "MIT", "linux-x64", "", R"(bun-linux-x64\.zip)",
+     "https://github.com/oven-sh/bun/releases/download/bun-v{v}/{file}"},
+    {"bun", "", "MIT", "linux-x64", "baseline", R"(bun-linux-x64-baseline\.zip)",
+     "https://github.com/oven-sh/bun/releases/download/bun-v{v}/{file}"},
+    {"deno", "", "MIT", "linux-x64", "", R"(deno-x86_64-unknown-linux-gnu\.zip)",
+     "https://github.com/denoland/deno/releases/download/v{v}/{file}"},
+    {"python", "", "PSF-2.0", "linux-x64", "",
+     R"(cpython-{v}-\d{8}-x86_64-unknown-linux-gnu-install_only_stripped\.tar\.gz)", ""},
+    {"mailpit", "", "MIT", "linux-x64", "", R"(mailpit-linux-amd64\.tar\.gz)",
+     "https://github.com/axllent/mailpit/releases/download/v{v}/{file}"},
+    // D40: macOS on Apple Silicon (D36.2). FloServer's own builds where the
+    // project publishes none (MariaDB and Valkey too)...
+    {"php", "", "PHP-3.01", "macos-arm64", "nts", R"(php-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
+    {"nginx", "", "BSD-2-Clause", "macos-arm64", "", R"(nginx-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
+    {"apache", "", "Apache-2.0", "macos-arm64", "", R"(apache-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
+    {"postgresql", "", "PostgreSQL", "macos-arm64", "", R"(postgresql-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
+    {"mariadb", "", "GPL-2.0", "macos-arm64", "", R"(mariadb-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
+    {"valkey", "", "BSD-3-Clause", "macos-arm64", "", R"(valkey-{v}-[1-9]\d{0,4}-macos-arm64\.tar\.gz)", ""},
+    // ...and the projects' own. MySQL's name carries the macOS it was built on.
+    {"mysql", "", "GPL-2.0", "macos-arm64", "", R"(mysql-{v}-macos1\d-arm64\.tar\.gz)",
+     "https://cdn.mysql.com/Downloads/MySQL-8.4/{file}"},
+    {"node", "", "MIT", "macos-arm64", "", R"(node-v{v}-darwin-arm64\.tar\.gz)", "https://nodejs.org/dist/v{v}/{file}"},
+    {"bun", "", "MIT", "macos-arm64", "", R"(bun-darwin-aarch64\.zip)",
+     "https://github.com/oven-sh/bun/releases/download/bun-v{v}/{file}"},
+    {"deno", "", "MIT", "macos-arm64", "", R"(deno-aarch64-apple-darwin\.zip)",
+     "https://github.com/denoland/deno/releases/download/v{v}/{file}"},
+    {"python", "", "PSF-2.0", "macos-arm64", "",
+     R"(cpython-{v}-\d{8}-aarch64-apple-darwin-install_only_stripped\.tar\.gz)", ""},
+    {"mailpit", "", "MIT", "macos-arm64", "", R"(mailpit-darwin-arm64\.tar\.gz)",
+     "https://github.com/axllent/mailpit/releases/download/v{v}/{file}"},
 }};
 
 std::string join(std::initializer_list<std::string_view> parts) {
@@ -326,8 +369,7 @@ Classified classify(const std::string& path) {
 }  // namespace
 
 std::optional<OurBuild> our_build(const CdnPath& p) {
-    if (!p.listable || (p.runtime != "php" && p.runtime != "nginx") ||
-        (!p.platform.starts_with("linux-") && !p.platform.starts_with("macos-"))) {
+    if (!p.listable || !ours_on(p.runtime, p.platform)) {
         return std::nullopt;
     }
     // <name>-<v>-<build>-<platform>.tar.gz (the catalog row has matched it).
