@@ -1941,7 +1941,7 @@ int redis(const std::vector<std::string>& args) {
     if (!client) {
         return 1;
     }
-    const auto status = client->call("redis.status");
+    const auto status = client->call("redis.status", {{"projects", true}});  // with the projects that have Redis on
     if (!status || !status->ok) {
         return print_mail_refusal(status);
     }
