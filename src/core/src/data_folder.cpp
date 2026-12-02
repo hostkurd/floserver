@@ -853,8 +853,8 @@ bool is_uninstall_item(const fs::path& data, const fs::path& path) {
             return true;
         }
     }
-    if (p == (data / "garnet").lexically_normal()) {
-        return true;  // Redis's data (D30)
+    if (p == (data / "garnet").lexically_normal() || p == (data / "valkey").lexically_normal()) {
+        return true;  // Redis's data (D30, D39)
     }
     // A database server's folder is named after its family and series:
     // "mariadb-11.4", "mysql-8.4" (D28).
@@ -906,6 +906,7 @@ std::vector<CleanItem> uninstall_items(const fs::path& data, bool runtimes, bool
             }
         }
         add(data / "garnet");  // Redis's keys (D30)
+        add(data / "valkey");  // on Linux and macOS (D39)
     }
     return out;
 }

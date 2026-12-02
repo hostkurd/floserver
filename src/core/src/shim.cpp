@@ -126,8 +126,9 @@ std::optional<ShimTarget> php_target(const InstalledRuntime& php, const ProjectC
     if (app) {
         settings.mail_ini = mail_php_ini(*app, installed);
     }
-    // phpredis for a project with Redis on, as in its pool (D30).
-    if (project.redis) {
+    // phpredis as in its pool: a project with Redis on (D30); every project
+    // while Valkey is installed (D39.5).
+    if (project.redis || !kPhpRedisPlatform) {
         settings.redis_extension = php_redis_extension(installed, php.version);
     }
     const std::string key =

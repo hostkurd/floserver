@@ -161,6 +161,46 @@ inline constexpr int kGarnetCheckpointSeconds = 300;
 // The names of this process's environment variables.
 [[nodiscard]] std::vector<std::string> environment_names();
 
+// --- Valkey (D39): Redis on Linux and macOS ------------------------------------------
+//
+// The same service runs Valkey (BSD-3-Clause, the open Redis fork) there:
+// the Valkey project's own build on Linux, FloServer's on macOS. It needs
+// no .NET and supports everything Redis does. What changes from Garnet:
+//   <data>/valkey   valkey.conf (owner-only: the password and every
+//                   setting, the only argument), valkey.sock (0600),
+//                   dump.rdb (SAVE, and "save 300 1" while it runs),
+//                   status.json
+//   log             <data>/web/logs/valkey.log
+// No TCP at all ("port 0"), so only the socket reaches it. The memory limit
+// is "maxmemory" with "noeviction": a full Redis answers writes with an
+// error rather than dropping keys a project relies on.
+
+enum class RedisServer : std::uint8_t { Garnet, Valkey };
+#ifdef _WIN32
+inline constexpr RedisServer kDefaultRedisServer = RedisServer::Garnet;
+#else
+inline constexpr RedisServer kDefaultRedisServer = RedisServer::Valkey;
+#endif
+inline constexpr std::string_view kValkeyRuntime = "valkey";
+inline constexpr std::string_view kValkeySecretName = "valkey/password";
+
+// "Garnet" or "Valkey", for messages; the runtime and the secret's name.
+[[nodiscard]] std::string_view redis_server_name(RedisServer server);
+[[nodiscard]] std::string_view redis_server_runtime(RedisServer server);
+[[nodiscard]] std::string_view redis_secret_name(RedisServer server);
+
+[[nodiscard]] GarnetPaths valkey_paths(const std::filesystem::path& data);  // `checkpoints` is the folder itself
+[[nodiscard]] GarnetPaths redis_paths(const std::filesystem::path& data, RedisServer server);
+[[nodiscard]] const InstalledRuntime* newest_valkey(const std::vector<InstalledRuntime>& installed);
+// bin/valkey-server in a Valkey install: at its top, in its one folder (the
+// official archive's valkey-<v>-jammy-x86_64/), or that folder's one folder.
+[[nodiscard]] std::optional<std::filesystem::path> valkey_server(const std::filesystem::path& install_dir);
+// valkey.conf's text: the socket, no TCP, the folder and its dump.rdb, the
+// password, the memory limit, no DEBUG/MODULE/CONFIG-of-protected settings.
+[[nodiscard]] std::string valkey_config_text(const GarnetPaths& paths, std::string_view password, int memory_mb);
+// Why the socket can't be made, named for `server`.
+[[nodiscard]] std::optional<std::string> redis_socket_problem(const GarnetPaths& paths, RedisServer server);
+
 // --- the relay's first look -------------------------------------------------------
 
 enum class FirstBytes : std::uint8_t {
@@ -222,9 +262,10 @@ struct RespReply {
                                                     std::string_view php_version);
 // php_redis.dll in such an install (at its top), or nothing.
 [[nodiscard]] std::optional<std::filesystem::path> php_redis_dll(const std::filesystem::path& install_dir);
-// The DLL a project's php.ini loads for this PHP: when Garnet is installed
-// and a matching php-redis is. Windows only (elsewhere the build has its
-// own extensions; `windows` is for tests); empty otherwise.
+// The extension a project's php.ini loads for this PHP: on Windows, the DLL
+// of a matching php-redis while Garnet is installed; elsewhere (D39.5) the
+// PHP build's own ext/redis.so while Valkey is installed. `windows` is for
+// tests; empty otherwise.
 #ifdef _WIN32
 inline constexpr bool kPhpRedisPlatform = true;
 #else

@@ -164,8 +164,10 @@ public:
         PhpIniSettings out =
             effective_php_settings(series, found != series_.end() ? &found->second : nullptr, text->second, project);
         out.mail_ini = mail_;
-        if (project != nullptr && project->redis) {
-            out.redis_extension = php_redis_extension(*installed_, php.version);  // D30
+        // D30: a project with Redis on (Windows' phpredis DLL); D39.5: every
+        // project while Valkey is installed (the build's own redis.so).
+        if ((project != nullptr && project->redis) || !kPhpRedisPlatform) {
+            out.redis_extension = php_redis_extension(*installed_, php.version);
         }
         return out;
     }

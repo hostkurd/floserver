@@ -409,8 +409,19 @@ struct Service {
                 }
                 redis->reload();  // the new install, before the hold lets Garnet start again
             }
+            if (name == core::kValkeyRuntime) {
+                // Valkey (D39): only the newest stays.
+                const core::RedisService::RemovalHold hold = redis->hold_for_removal();
+                for (const core::InstalledRuntime& r : core::list_installed(core::runtimes_dir(*data))) {
+                    if (r.name == name && r.version != version) {
+                        core::ServiceRefusal ignored;  // left for the user to remove
+                        (void)runtimes->remove(r.name, core::path_to_utf8(r.dir.filename()), ignored);
+                    }
+                }
+                redis->reload();  // the new install, before the hold lets Valkey start again
+            }
             if (name == core::kGarnetRuntime || name == core::kDotnetRuntime || name == core::kPhpRedisRuntime ||
-                name == "php") {
+                name == core::kValkeyRuntime || name == "php") {
                 redis->reload();
                 if (web) {
                     (void)web->reload();  // the pools load the newest phpredis now
@@ -568,7 +579,8 @@ struct Service {
                     ? databases->hold_for_removal(version, name)
                     : floserver::core::DatabaseService::RemovalHold();
             // Garnet saves and stops first (D30): its program is in use while it runs.
-            const bool is_garnet = name == floserver::core::kGarnetRuntime && redis;
+            const bool is_garnet =
+                (name == floserver::core::kGarnetRuntime || name == floserver::core::kValkeyRuntime) && redis;
             floserver::core::RedisService::RemovalHold redis_hold =
                 is_garnet ? redis->hold_for_removal() : floserver::core::RedisService::RemovalHold();
             // Mailpit stops first (its program and database are in use while it runs).
@@ -1344,7 +1356,8 @@ struct Service {
     }
 
     // Redis's .env lines (D30) for a project with "redis": true while Garnet
-    // is installed: phpredis when the project's PHP has its DLL, else predis.
+    // (Valkey off Windows, D39) is installed: phpredis when the project's
+    // PHP has it, else predis.
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> redis_env_lines(
         const std::string& name, const floserver::core::ProjectConfig& config) const {
         namespace core = floserver::core;
@@ -1409,9 +1422,11 @@ struct Service {
         }
         if (r.method == "redis.password") {
             if (!redis->port()) {
+                const std::string runtime(core::redis_server_runtime(core::kDefaultRedisServer));
                 return protocol::make_error(r.id, "not_installed",
-                                            "Redis (Garnet) isn't installed: download it in Settings → Runtimes "
-                                            "(or: flo install garnet)");
+                                            "Redis (" + std::string(core::redis_server_name(core::kDefaultRedisServer)) +
+                                                ") isn't installed: download it in Settings → Runtimes (or: flo install " +
+                                                runtime + ")");
             }
             std::string why;
             const auto password = redis->password(why);

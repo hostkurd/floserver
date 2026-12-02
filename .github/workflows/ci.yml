@@ -667,6 +667,26 @@ jobs:
         run: |
           grep -E 'TEST CASE|ERROR|FATAL|values:|logged:|runtime error|Sanitizer|SUMMARY|AH[0-9]{5}|--- FloServer|Timeout|tests failed' test.log | head -60 |
             while IFS= read -r line; do echo "::error title=floserver_tests::${line}"; done
+      # D39: the service runs the Valkey project's own Linux build (as the
+      # list has it): password, socket only, saved before it sleeps, a
+      # runaway script ended. Fetched from Valkey's site, checked against its
+      # .sha256.
+      - name: Valkey behind the service (the official Linux build)
+        shell: bash
+        env:
+          VALKEY_VERSION: 9.2.1
+        run: |
+          set -u
+          v="$VALKEY_VERSION"; f="valkey-$v-jammy-x86_64.tar.gz"
+          dir="$RUNNER_TEMP/valkey"; mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/$f" "https://download.valkey.io/releases/$f"
+          curl -fsSL --retry 3 -o "$dir/$f.sha256" "https://download.valkey.io/releases/$f.sha256"
+          (cd "$dir" && sha256sum -c "$f.sha256")
+          mkdir -p "$dir/install" && tar -xzf "$dir/$f" -C "$dir/install"
+          out=$(FLOSERVER_TEST_VALKEY="$dir/install" build/tests/floserver_tests -tc="*Valkey*,*valkey*" 2>&1) && rc=0 || rc=$?
+          echo "$out" | tail -n 5
+          [ $rc -eq 0 ] && ! grep -q "isn't set; skipped" <<<"$out" && grep -Eq '\| *0 failed' <<<"$out" || { echo "::error title=Valkey::$(echo "$out" | tail -n 30 | tr '\n' '|' | cut -c1-3000)"; exit 1; }
+
       # D38: Linux end to end from the live CDN, as a user gets it: the
       # signed list (libcurl), our Linux nginx and PHP 8.2-8.5 (tar.gz), each
       # PHP's built-ins, ext/*.so and root certificates (https from PHP),
@@ -745,6 +765,27 @@ jobs:
             sleep 1
           done
           case "$body" in "shop 8.5."*" /off pdo_mysql no-xdebug") ;; *) fail "xdebug back off (got '$body')" "$(diagnostics)" ;; esac
+          # D39: Redis through Valkey, once the live list has it for Linux:
+          # every project's PHP loads the build's phpredis (D39.5), which
+          # sets and gets a key through FloServer's relay.
+          if grep -q 'valkey-[0-9.]*-jammy-x86_64' "$FLOSERVER_DATA_DIR/state/manifest.json"; then
+            run "flo install valkey" "$bin/flo" install valkey
+            out=$(cd "$site" && "$OLDPWD/$bin/flo" use redis on 2>&1) || fail "flo use redis on" "$out || $(diagnostics)"
+            envs=$("$bin/flo" env e2e-shop --show 2>&1 || true)
+            rport=$(sed -n 's/^REDIS_PORT=//p' <<<"$envs" | head -1)
+            rpass=$(sed -n 's/^REDIS_PASSWORD=//p' <<<"$envs" | head -1)
+            [ -n "$rport" ] && [ ${#rpass} -eq 64 ] || fail "Redis lines in flo env" "$(grep -v PASSWORD <<<"$envs")"
+            printf '<?php $r = new Redis(); $r->connect("127.0.0.1", %s); $r->auth("%s"); $r->set("e2e_k", "v1"); echo "redis ", $r->get("e2e_k"), " ", phpversion("redis");' "$rport" "$rpass" > "$site/public/redis.php"
+            for i in $(seq 1 30); do
+              body=$(get "/redis.php")
+              case "$body" in "redis v1 "*) break ;; esac
+              sleep 1
+            done
+            case "$body" in "redis v1 "[0-9]*) ;; *) fail "phpredis to Valkey (got '$body')" "$(diagnostics) || $("$bin/flo" redis 2>&1)" ;; esac
+            run "flo redis" "$bin/flo" redis
+          else
+            echo "::notice title=Linux end to end::the live list has no Valkey yet: Redis not checked"
+          fi
           # Stopping waits for the service; then nothing of it is left: no
           # floserverd, nothing from the data folder, the port free.
           run "flo service stop" "$bin/flo" service stop

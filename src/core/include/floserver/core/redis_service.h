@@ -1,6 +1,7 @@
 #pragma once
 
-// Garnet, run by the service (D30; garnet.h has what's written where).
+// Garnet (Windows, D30) or Valkey (Linux and macOS, D39), run by the
+// service; garnet.h has what's written where. Below, "Garnet" is either.
 //
 // Sleep when idle (D11), as Mailpit and MariaDB do: the service holds the
 // public port (6379, or the one config.json keeps; 127.0.0.1 only) and
@@ -52,6 +53,11 @@ struct RedisServiceConfig {
     // Changes config.json under the lock every other change takes
     // (ProjectService::change_config); empty: loaded and saved directly.
     std::function<bool(const std::function<void(AppConfig&)>& change, std::string& error)> change_config;
+    // Garnet on Windows, Valkey elsewhere (D39); tests choose.
+    RedisServer server = kDefaultRedisServer;
+    // Valkey: how long a script that changed keys (SCRIPT KILL can't end
+    // it) may hold everything before Valkey is stopped without a save.
+    std::chrono::seconds unkillable_limit{60};
 };
 
 class RedisService {
@@ -120,8 +126,14 @@ private:
     void run_detached(std::function<void()> work);
     void tick(std::chrono::steady_clock::time_point now);
     void refresh_keys() noexcept;
+    // Valkey (D39) never stops a script by itself: one that answers BUSY
+    // (past busy-reply-threshold, 5 s) is ended with SCRIPT KILL / FUNCTION KILL.
+    void end_busy_script() noexcept;
     bool remove_stale_socket(std::string& error) const;
     bool ensure_secret_files(std::string& error);
+    // The config file's text for this server (Valkey's carries the memory limit too).
+    [[nodiscard]] std::string config_text(std::string_view password, int memory_mb) const;
+    [[nodiscard]] std::string name() const { return std::string(redis_server_name(config_.server)); }
     // One command on Garnet's socket after AUTH; never through the relay.
     [[nodiscard]] std::optional<RespReply> command(const std::vector<std::string_view>& args,
                                                    std::chrono::milliseconds limit);
@@ -132,6 +144,7 @@ private:
     // Ordered for size (clang-tidy's padding check); what guards what is noted.
     std::unique_ptr<ChildProcess> process_;              // mutex_
     std::chrono::steady_clock::time_point retry_after_;  // mutex_
+    std::chrono::steady_clock::time_point last_busy_check_;  // the supervisor's thread
     std::int64_t keys_ = 0;                              // mutex_: DBSIZE when last asked
     std::atomic<std::int64_t> refused_{0};               // connections closed as HTTP
     std::atomic<std::chrono::steady_clock::rep> last_activity_{0};
@@ -165,6 +178,8 @@ private:
     bool stopped_ = false;         // mutex_
     std::atomic<bool> keys_dirty_{false};
     std::atomic<bool> refreshing_{false};
+    std::atomic<bool> busy_checking_{false};  // Valkey: a script past its time is being looked for
+    std::optional<std::chrono::steady_clock::time_point> unkillable_since_;  // end_busy_script() only
     std::atomic<bool> stopping_{false};
 };
 

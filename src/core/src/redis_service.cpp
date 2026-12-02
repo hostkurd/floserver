@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <stdexcept>
 #include <system_error>
 #include <vector>
 
@@ -115,7 +116,7 @@ std::optional<RespReply> authed_command(const fs::path& socket_path, const std::
 }  // namespace
 
 RedisService::RedisService(RedisServiceConfig config, SecretStore secrets)
-    : secrets_(std::move(secrets)), config_(std::move(config)), paths_(garnet_paths(config_.data_dir)) {
+    : secrets_(std::move(secrets)), config_(std::move(config)), paths_(redis_paths(config_.data_dir, config_.server)) {
     if (!config_.probe) {
         config_.probe = can_listen_on_loopback;
     }
@@ -188,8 +189,9 @@ void RedisService::reload() {
     }
     const RedisSettings settings = read_redis_settings(*app);
     const auto installed = list_installed(runtimes_dir(config_.data_dir));
-    const InstalledRuntime* garnet = newest_garnet(installed);
-    const InstalledRuntime* dotnet = newest_dotnet(installed);
+    const bool valkey = config_.server == RedisServer::Valkey;
+    const InstalledRuntime* garnet = valkey ? newest_valkey(installed) : newest_garnet(installed);
+    const InstalledRuntime* dotnet = valkey ? nullptr : newest_dotnet(installed);
 
     if (garnet == nullptr) {
         std::unique_ptr<ChildProcess> process;
@@ -217,13 +219,14 @@ void RedisService::reload() {
 
     std::string install_error;
     fs::path entry;
-    if (const auto e = garnet_entry(garnet->dir)) {
+    if (const auto e = valkey ? valkey_server(garnet->dir) : garnet_entry(garnet->dir)) {
         entry = *e;
     } else {
-        install_error = "Garnet's GarnetServer program is missing from " + path_to_utf8(garnet->dir);
+        install_error = valkey ? "Valkey's bin/valkey-server is missing from " + path_to_utf8(garnet->dir)
+                               : "Garnet's GarnetServer program is missing from " + path_to_utf8(garnet->dir);
     }
     // Either layout runs on .NET: GarnetServer.dll through dotnet, the apphost through DOTNET_ROOT.
-    if (install_error.empty() && dotnet == nullptr) {
+    if (!valkey && install_error.empty() && dotnet == nullptr) {
         install_error = "the .NET " + std::string(kGarnetDotnetSeries) +
                         " runtime Garnet needs isn't installed: install Garnet again in Settings → Runtimes "
                         "(or: flo install garnet)";
@@ -321,7 +324,8 @@ bool RedisService::ensure_secret_files(std::string& error) {
             return true;
         }
     }
-    std::string password = secrets_.read(std::string(kRedisSecretName)).value_or(std::string());
+    const std::string secret_name(redis_secret_name(config_.server));
+    std::string password = secrets_.read(secret_name).value_or(std::string());
     if (password.size() != 64 || !from_hex(password)) {
         std::array<std::uint8_t, 32> bytes{};
         if (!random_bytes(bytes, error)) {
@@ -329,7 +333,7 @@ bool RedisService::ensure_secret_files(std::string& error) {
         }
         password = to_hex(bytes);
         wipe(bytes);
-        if (!secrets_.save(std::string(kRedisSecretName), password, error)) {
+        if (!secrets_.save(secret_name, password, error)) {
             error = "can't keep Redis's password: " + error;
             return false;
         }
@@ -338,13 +342,23 @@ bool RedisService::ensure_secret_files(std::string& error) {
     if (!make_owner_only_folder(paths_.dir, error)) {
         return false;
     }
-    const std::string text = garnet_config_text(password);
-    if (read_small_file(paths_.config, 4096) != text && !write_private_file_atomically(paths_.config, text, error)) {
+    int memory_mb = kDefaultRedisMemoryMb;
+    {
+        const std::lock_guard lock(mutex_);
+        memory_mb = settings_.memory_mb;
+    }
+    const std::string text = config_text(password, memory_mb);
+    if (read_small_file(paths_.config, 8192) != text && !write_private_file_atomically(paths_.config, text, error)) {
         return false;
     }
     const std::lock_guard lock(mutex_);
     password_ = std::move(password);
     return true;
+}
+
+std::string RedisService::config_text(std::string_view password, int memory_mb) const {
+    return config_.server == RedisServer::Valkey ? valkey_config_text(paths_, password, memory_mb)
+                                                 : garnet_config_text(password);
 }
 
 std::optional<std::string> RedisService::password(std::string& error) {
@@ -376,11 +390,12 @@ bool RedisService::ensure_running(std::string& error) {
         return false;
     }
     if (held_ > 0) {
-        error = "Garnet is being updated or removed; try again in a moment";
+        error = name() + " is being updated or removed; try again in a moment";
         return false;
     }
     if (!installed_) {
-        error = "Redis (Garnet) isn't installed: download it in Settings → Runtimes (or: flo install garnet)";
+        error = "Redis (" + name() + ") isn't installed: download it in Settings → Runtimes (or: flo install " +
+                std::string(redis_server_runtime(config_.server)) + ")";
         return false;
     }
     if (!install_error_.empty()) {
@@ -402,18 +417,27 @@ bool RedisService::ensure_running(std::string& error) {
 
     std::string why;
     std::unique_ptr<ChildProcess> process;
+    const bool valkey = config_.server == RedisServer::Valkey;
     try {
         std::string password;
-        const auto launch = garnet_launch(entry, dotnet_dir, why);
+        // Valkey: its program with valkey.conf, the only argument (D39).
+        const auto launch = valkey ? std::optional<GarnetLaunch>(GarnetLaunch{entry, {path_to_utf8(paths_.config)}})
+                                   : garnet_launch(entry, dotnet_dir, why);
         if (!launch) {
             // why is set
-        } else if (const auto problem = garnet_socket_problem(paths_)) {
+        } else if (const auto problem = redis_socket_problem(paths_, config_.server)) {
             why = *problem;  // never TCP instead: another program could take a TCP port first
         } else if (ensure_secret_files(why) && make_owner_only_folder(paths_.dir, why) && remove_stale_socket(why) &&
                    make_owner_only_files(paths_.dir, why)) {
             {
                 const std::lock_guard l(mutex_);
                 password = password_;
+            }
+            // Valkey's file has the memory limit too: as it is now.
+            const std::string text = config_text(password, memory_mb);
+            if (valkey && read_small_file(paths_.config, 8192) != text &&
+                !write_private_file_atomically(paths_.config, text, why)) {
+                throw std::runtime_error(why);
             }
             std::error_code ec;
             fs::create_directories(paths_.checkpoints, ec);
@@ -422,14 +446,18 @@ bool RedisService::ensure_running(std::string& error) {
             ChildOptions o;
             o.program = launch->program;
             o.args = launch->args;
-            for (std::string& a : garnet_args(paths_, memory_mb)) {
-                o.args.push_back(std::move(a));
+            if (!valkey) {
+                for (std::string& a : garnet_args(paths_, memory_mb)) {
+                    o.args.push_back(std::move(a));
+                }
             }
             o.working_dir = paths_.dir;
-            if (!dotnet_dir.empty()) {
+            if (!valkey && !dotnet_dir.empty()) {
                 o.env = garnet_env(dotnet_dir);
             }
-            o.remove_env = garnet_env_names_removed(environment_names());
+            if (!valkey) {
+                o.remove_env = garnet_env_names_removed(environment_names());
+            }
             o.output_log = paths_.log;
 #ifdef _WIN32
             // A real (empty) standard input: a child without a console and
@@ -461,7 +489,7 @@ bool RedisService::ensure_running(std::string& error) {
                     process->kill();
                     process.reset();
                     const std::string said = log_since(paths_.log, log_from);
-                    why = ended ? "Garnet stopped as it started" : "Garnet didn't answer in time";
+                    why = name() + (ended ? " stopped as it started" : " didn't answer in time");
                     if (!said.empty()) {
                         why += ": " + said;
                     } else if (!answer.empty()) {
@@ -472,15 +500,15 @@ bool RedisService::ensure_running(std::string& error) {
         }
     } catch (const std::exception& e) {
         process.reset();
-        why = std::string("Garnet couldn't be started: ") + e.what();
+        why = name() + " couldn't be started: " + e.what();
     } catch (...) {
         process.reset();
-        why = "Garnet couldn't be started";
+        why = name() + " couldn't be started";
     }
     try {
         why = clean_error_text(why);
     } catch (...) {
-        why = "Garnet couldn't be started";
+        why = "Redis couldn't be started";
     }
     touch();
     lock.lock();
@@ -547,7 +575,7 @@ void RedisService::note_save(const std::optional<RespReply>& saved) {
     if (saved && saved->type == '+') {
         save_error_.clear();  // kept until a SAVE works again
     } else {
-        save_error_ = clean_error_text(saved ? saved->text : std::string("Garnet didn't answer SAVE"));
+        save_error_ = clean_error_text(saved ? saved->text : name() + " didn't answer SAVE");
     }
     if (save_error_ != before) {
         save_status_locked();
@@ -661,7 +689,7 @@ void RedisService::serve(std::uintptr_t client) {
             relay_sockets(client, upstream, [this] { touch(); });
         } else {
             // A Redis client reads this as an error; no paths or log text in it.
-            answer_and_close(client, "-ERR Redis (Garnet) isn't available just now; FloServer's window says why\r\n");
+            answer_and_close(client, "-ERR Redis (" + name() + ") isn't available just now; FloServer's window says why\r\n");
         }
     }
     if (relayed) {
@@ -675,7 +703,7 @@ void RedisService::tick(Clock::time_point now) {
     {
         const std::lock_guard lock(mutex_);
         if (state_ == State::Running && process_ && !process_->running()) {
-            error_ = clean_error_text("Garnet stopped: " + log_since(paths_.log, 0));
+            error_ = clean_error_text(name() + " stopped: " + log_since(paths_.log, 0));
             process_.reset();
             state_ = State::Asleep;
         }
@@ -698,6 +726,17 @@ void RedisService::tick(Clock::time_point now) {
         run_detached([this] {
             std::string ignored;  // shown by the status
             (void)ensure_running(ignored);
+        });
+    }
+    // Valkey: a relayed connection open and nothing relayed for 5 s may be
+    // a script that never ends (Garnet stops its own after 5 s).
+    const auto quiet_since = Clock::time_point(Clock::duration(last_activity_.load()));
+    if (config_.server == RedisServer::Valkey && active_ > 0 && now - quiet_since >= 5s &&
+        now - last_busy_check_ >= 5s && !busy_checking_.exchange(true)) {
+        last_busy_check_ = now;
+        run_detached([this] {
+            end_busy_script();
+            busy_checking_ = false;
         });
     }
     if (keys_dirty_ && !refreshing_.exchange(true)) {
@@ -723,6 +762,53 @@ std::optional<RespReply> RedisService::command(const std::vector<std::string_vie
         return std::nullopt;
     }
     return authed_command(paths_.socket, password, args, limit);
+}
+
+void RedisService::end_busy_script() noexcept {
+    try {
+        const auto reply = command({"PING"}, 8s);
+        if (!reply || reply->type != '-' || !reply->text.starts_with("BUSY")) {
+            unkillable_since_.reset();
+            return;
+        }
+        // A script, or a function: whichever runs; the other answers NOTBUSY.
+        const auto script = command({"SCRIPT", "KILL"}, kCommandLimit);
+        const auto function = command({"FUNCTION", "KILL"}, kCommandLimit);
+        const auto unkillable = [](const std::optional<RespReply>& r) {
+            return r && r->type == '-' && r->text.starts_with("UNKILLABLE");
+        };
+        if (!unkillable(script) && !unkillable(function)) {
+            unkillable_since_.reset();
+            return;
+        }
+        // One that has changed keys can't be killed, and Valkey answers
+        // nothing else until it ends: after a minute it's stopped without a
+        // save (SAVE would wait behind the script too).
+        const auto now = Clock::now();
+        if (!unkillable_since_) {
+            unkillable_since_ = now;
+        }
+        if (now - *unkillable_since_ < config_.unkillable_limit) {
+            return;
+        }
+        unkillable_since_.reset();
+        std::unique_ptr<ChildProcess> stuck;
+        {
+            const std::lock_guard lock(mutex_);
+            if (state_ != State::Running || !process_) {
+                return;
+            }
+            stuck = std::move(process_);
+            ++killing_;
+            state_ = State::Saving;
+            error_ = "a Lua script that changed keys ran too long: Valkey was stopped, so changes since its last "
+                     "save are lost";
+            save_error_ = error_;
+            save_status_locked();
+        }
+        kill_and_note(std::move(stuck), false);
+    } catch (...) {  // NOLINT(bugprone-empty-catch): looked for again on a later tick
+    }
 }
 
 void RedisService::refresh_keys() noexcept {
@@ -769,9 +855,12 @@ json RedisService::status() const {
     const std::lock_guard lock(mutex_);
     json s = json::object();
     s["installed"] = installed_;
+    s["server"] = std::string(redis_server_runtime(config_.server));  // "garnet" or "valkey" (D39)
     if (installed_) {
         s["version"] = version_;
-        s["dotnet_version"] = dotnet_version_;
+        if (config_.server == RedisServer::Garnet) {
+            s["dotnet_version"] = dotnet_version_;
+        }
     }
     const char* state = "not_installed";
     std::string error;
@@ -887,7 +976,7 @@ bool RedisService::flush(ServiceRefusal& refusal) {
     }
     const auto reply = command({"FLUSHALL"}, kSaveLimit);
     if (!reply || reply->type != '+') {
-        refusal = {"redis_failed", "Garnet didn't delete the keys" +
+        refusal = {"redis_failed", name() + " didn't delete the keys" +
                                        (reply ? ": " + clean_error_text(reply->text) : std::string())};
         return false;
     }
