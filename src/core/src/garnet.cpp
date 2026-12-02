@@ -201,6 +201,93 @@ std::optional<GarnetLaunch> garnet_launch(const fs::path& entry, const fs::path&
     return GarnetLaunch{entry, {}};
 }
 
+std::string_view redis_server_name(RedisServer server) { return server == RedisServer::Valkey ? "Valkey" : "Garnet"; }
+
+std::string_view redis_server_runtime(RedisServer server) {
+    return server == RedisServer::Valkey ? kValkeyRuntime : kGarnetRuntime;
+}
+
+std::string_view redis_secret_name(RedisServer server) {
+    return server == RedisServer::Valkey ? kValkeySecretName : kRedisSecretName;
+}
+
+GarnetPaths valkey_paths(const fs::path& data) {
+    GarnetPaths p;
+    p.dir = data / "valkey";
+    p.config = p.dir / "valkey.conf";
+    p.socket = p.dir / "valkey.sock";
+    p.checkpoints = p.dir;  // dump.rdb is in the folder itself
+    p.status = p.dir / "status.json";
+    p.log = data / "web" / "logs" / "valkey.log";
+    return p;
+}
+
+GarnetPaths redis_paths(const fs::path& data, RedisServer server) {
+    return server == RedisServer::Valkey ? valkey_paths(data) : garnet_paths(data);
+}
+
+const InstalledRuntime* newest_valkey(const std::vector<InstalledRuntime>& installed) {
+    return newest_of(installed, kValkeyRuntime);
+}
+
+std::optional<fs::path> valkey_server(const fs::path& install_dir) {
+    fs::path dir = install_dir;
+    for (int depth = 0; depth < 3; ++depth) {
+        std::error_code ec;
+        if (fs::is_regular_file(dir / "bin" / "valkey-server", ec)) {
+            return dir / "bin" / "valkey-server";
+        }
+        const auto next = only_folder(dir);
+        if (!next) {
+            break;
+        }
+        dir = *next;
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+// A value in valkey.conf, quoted: the parser takes "..." with \" and \\.
+std::string conf_quoted(std::string_view text) {
+    std::string out = "\"";
+    for (const char c : text) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+        }
+        out += c;
+    }
+    out += '"';
+    return out;
+}
+
+}  // namespace
+
+std::string valkey_config_text(const GarnetPaths& paths, std::string_view password, int memory_mb) {
+    std::string t;
+    t += "# Written by FloServer for its Redis (Valkey); replaced on every start, so edits here are lost.\n";
+    t += "# Change Redis in FloServer's Settings -> Redis.\n";
+    t += "port 0\n";  // no TCP: only the owner-only socket reaches it
+    t += "unixsocket " + conf_quoted(mailpit_socket_text(paths.socket)) + "\n";
+    t += "unixsocketperm 600\n";
+    t += "dir " + conf_quoted(path_to_utf8(paths.dir)) + "\n";
+    t += "dbfilename dump.rdb\n";
+    t += "save 300 1\n";
+    t += "appendonly no\n";
+    t += "requirepass " + conf_quoted(password) + "\n";
+    t += "maxmemory " + std::to_string(memory_mb) + "mb\n";
+    t += "maxmemory-policy noeviction\n";
+    t += "daemonize no\n";
+    t += "supervised no\n";
+    t += "logfile \"\"\n";  // to standard output: the service writes it to valkey.log
+    t += "protected-mode yes\n";
+    t += "enable-debug-command no\n";
+    t += "enable-module-command no\n";
+    t += "enable-protected-configs no\n";
+    t += "busy-reply-threshold 5000\n";
+    return t;
+}
+
 const InstalledRuntime* newest_garnet(const std::vector<InstalledRuntime>& installed) {
     return newest_of(installed, kGarnetRuntime);
 }
@@ -210,16 +297,21 @@ const InstalledRuntime* newest_dotnet(const std::vector<InstalledRuntime>& insta
 }
 
 std::optional<std::string> garnet_socket_problem(const GarnetPaths& paths) {
+    return redis_socket_problem(paths, RedisServer::Garnet);
+}
+
+std::optional<std::string> redis_socket_problem(const GarnetPaths& paths, RedisServer server) {
+    const std::string name(redis_server_name(server));
     const std::string text = mailpit_socket_text(paths.socket);
     if (std::any_of(text.begin(), text.end(), [](char c) {
             const auto u = static_cast<unsigned char>(c);
             return u < 0x20 || u == 0x7F;
         })) {
         return "FloServer's data folder (" + clean_error_text(path_to_utf8(paths.dir)) +
-               ") has a control character in its path, so Garnet can't make its socket there";
+               ") has a control character in its path, so " + name + " can't make its socket there";
     }
     if (text.size() > max_local_socket_path()) {
-        return "FloServer's data folder path is too long for Garnet's socket (" + std::to_string(text.size()) +
+        return "FloServer's data folder path is too long for " + name + "'s socket (" + std::to_string(text.size()) +
                " characters; at most " + std::to_string(max_local_socket_path()) +
                "): set a shorter FLOSERVER_DATA_DIR";
     }
@@ -488,7 +580,20 @@ std::optional<fs::path> php_redis_dll(const fs::path& install_dir) {
 
 fs::path php_redis_extension(const std::vector<InstalledRuntime>& installed, std::string_view php_version,
                              bool windows) {
-    if (!windows || newest_garnet(installed) == nullptr) {
+    if (!windows) {
+        // D39.5: the PHP build's own phpredis while Valkey is installed.
+        if (newest_valkey(installed) == nullptr) {
+            return {};
+        }
+        for (const InstalledRuntime& r : installed) {
+            std::error_code ec;
+            if (r.name == "php" && r.version == php_version && fs::is_regular_file(r.dir / "ext" / "redis.so", ec)) {
+                return r.dir / "ext" / "redis.so";
+            }
+        }
+        return {};
+    }
+    if (newest_garnet(installed) == nullptr) {
         return {};
     }
     const InstalledRuntime* r = php_redis_for(installed, php_version);

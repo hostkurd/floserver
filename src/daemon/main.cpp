@@ -409,8 +409,19 @@ struct Service {
                 }
                 redis->reload();  // the new install, before the hold lets Garnet start again
             }
+            if (name == core::kValkeyRuntime) {
+                // Valkey (D39): only the newest stays.
+                const core::RedisService::RemovalHold hold = redis->hold_for_removal();
+                for (const core::InstalledRuntime& r : core::list_installed(core::runtimes_dir(*data))) {
+                    if (r.name == name && r.version != version) {
+                        core::ServiceRefusal ignored;  // left for the user to remove
+                        (void)runtimes->remove(r.name, core::path_to_utf8(r.dir.filename()), ignored);
+                    }
+                }
+                redis->reload();  // the new install, before the hold lets Valkey start again
+            }
             if (name == core::kGarnetRuntime || name == core::kDotnetRuntime || name == core::kPhpRedisRuntime ||
-                name == "php") {
+                name == core::kValkeyRuntime || name == "php") {
                 redis->reload();
                 if (web) {
                     (void)web->reload();  // the pools load the newest phpredis now
@@ -568,7 +579,8 @@ struct Service {
                     ? databases->hold_for_removal(version, name)
                     : floserver::core::DatabaseService::RemovalHold();
             // Garnet saves and stops first (D30): its program is in use while it runs.
-            const bool is_garnet = name == floserver::core::kGarnetRuntime && redis;
+            const bool is_garnet =
+                (name == floserver::core::kGarnetRuntime || name == floserver::core::kValkeyRuntime) && redis;
             floserver::core::RedisService::RemovalHold redis_hold =
                 is_garnet ? redis->hold_for_removal() : floserver::core::RedisService::RemovalHold();
             // Mailpit stops first (its program and database are in use while it runs).

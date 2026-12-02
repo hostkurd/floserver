@@ -212,7 +212,7 @@ json all_tools() {
         "service_status", "FloServer status",
         "What FloServer is running now: its version and memory, nginx's HTTP and HTTPS ports, Apache, each PHP "
         "version's servers (running or asleep) and the projects on them, Node.js, Bun, Deno and Python app "
-        "servers, the database servers (MariaDB, MySQL, PostgreSQL) with their ports, Redis (Garnet) and Mailpit. "
+        "servers, the database servers (MariaDB, MySQL, PostgreSQL) with their ports, Redis and Mailpit. "
         "Read-only.",
         no_arguments(),
         object_of({{"service", typed("object")},
@@ -496,8 +496,11 @@ json redis_server(const json& r) {
         if (error.find("no port is free") != std::string::npos) {
             out["error"] = "no port is free for Redis; FloServer's window shows why";
         } else if (error.find("is missing") != std::string::npos || error.find(".NET") != std::string::npos) {
-            out["error"] = "Redis (Garnet) isn't installed properly; install it again in Settings > Runtimes "
-                           "(or: flo install garnet)";
+            // Garnet on Windows, Valkey elsewhere (D39); older services don't say.
+            const bool valkey = text_of(r, "server") == "valkey";
+            out["error"] = std::string("Redis (") + (valkey ? "Valkey" : "Garnet") +
+                           ") isn't installed properly; install it again in Settings > Runtimes (or: flo install " +
+                           (valkey ? "valkey" : "garnet") + ")";
         } else {
             out["error"] = start_failure(error);
         }

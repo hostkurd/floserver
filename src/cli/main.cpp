@@ -88,7 +88,7 @@ void print_help(std::ostream& out) {
         << "  mail open                  Open the inbox in your browser\n"
         << "  mail test [address]        Send a test email to the inbox\n"
         << "  mail clear [--yes]         Delete every email in the inbox\n"
-        << "  redis                      Redis (Garnet): its state, address and key count\n"
+        << "  redis                      Redis (Garnet on Windows, Valkey elsewhere): its state, address, keys\n"
         << "  redis flush [--yes]        Delete every key on the shared Redis server\n"
         << "  trust                      Let your browsers trust FloServer's HTTPS certificates\n"
         << "  untrust                    Remove FloServer's certificate authority\n"
@@ -1053,7 +1053,7 @@ int use(const std::vector<std::string>& args) {
                   << "       flo use php <none|newest|auto>   no PHP, always the newest PHP, or as the folder says\n"
                   << "       (a project has one JavaScript runtime: flo use bun 1.3 replaces its node or deno)\n"
                   << "       (and one database: flo use postgresql 18 replaces its mariadb or mysql, and so on)\n"
-                  << "       flo use redis <on|off>   the shared Redis server (Garnet) for this project\n";
+                  << "       flo use redis <on|off>   the shared Redis server for this project\n";
         return 2;
     }
     const bool php_word = args[1] == "php" && (args[2] == floserver::core::kPhpNone ||
@@ -1755,7 +1755,7 @@ int env(const std::vector<std::string>& args) {
     }
     for (const auto& [key, value] : values) {
         std::string line = value;
-        if (!show && key == "DB_PASSWORD") {
+        if (!show && key.ends_with("_PASSWORD")) {  // DB_PASSWORD, REDIS_PASSWORD
             line = "********   (flo env --show)";
         } else if (!show && key == "DATABASE_URL") {
             // mysql://user:<password>@host...: the password hidden, or all
@@ -1921,7 +1921,7 @@ int mail(const std::vector<std::string>& args) {
     return 0;
 }
 
-// flo redis [flush [--yes]]: the shared Redis server, Garnet (D30).
+// flo redis [flush [--yes]]: the shared Redis server, Garnet (D30) or Valkey (D39).
 int redis(const std::vector<std::string>& args) {
     const std::string what = args.size() > 1 ? args[1] : "";
     bool yes = false;
@@ -1946,13 +1946,16 @@ int redis(const std::vector<std::string>& args) {
         return print_mail_refusal(status);
     }
     const auto& st = status->result;
+    // Older services don't say: Garnet.
+    const std::string runtime = st.value("server", std::string("garnet")) == "valkey" ? "valkey" : "garnet";
+    const std::string server = runtime == "valkey" ? "Valkey" : "Garnet";
     if (!st.value("installed", false)) {
-        std::cout << "Redis (Garnet) isn't installed. Install it with: flo install garnet\n";
+        std::cout << "Redis (" << server << ") isn't installed. Install it with: flo install " << runtime << "\n";
         return what.empty() ? 0 : 1;
     }
     if (what.empty()) {
-        std::cout << "Redis (Garnet " << printable(st, "version") << ")  " << printable(st, "state") << "\n"
-                  << "  Address  127.0.0.1:" << st.value("port", 0) << "   (password: flo env shows it in REDIS_PASSWORD)\n"
+        std::cout << "Redis (" << server << " " << printable(st, "version") << ")  " << printable(st, "state") << "\n"
+                  << "  Address  127.0.0.1:" << st.value("port", 0) << "   (password: flo env --show, REDIS_PASSWORD)\n"
                   << "  Keys     " << st.value("keys", 0) << "\n";
         std::string names;
         if (st.contains("projects") && st["projects"].is_array()) {
@@ -1967,10 +1970,12 @@ int redis(const std::vector<std::string>& args) {
             std::cout << "  " << printable(st, "error") << "\n";
         }
         if (st.contains("save_error")) {
-            std::cout << "  Garnet's last save failed, so its data may not come back after it stops: "
+            std::cout << "  " << server << "'s last save failed, so its data may not come back after it stops: "
                       << printable(st, "save_error") << "\n";
         }
-        std::cout << "  Not supported by Garnet: streams (XADD, XREAD) and WAIT.\n";
+        if (runtime == "garnet") {
+            std::cout << "  Not supported by Garnet: streams (XADD, XREAD) and WAIT.\n";
+        }
         return 0;
     }
     if (!yes) {

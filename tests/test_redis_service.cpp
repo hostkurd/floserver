@@ -156,6 +156,7 @@ void run_service_test(bool real) {
     REQUIRE(save_app_config(app_config_file(data), app, error));
 
     RedisServiceConfig config;
+    config.server = RedisServer::Garnet;  // Valkey's test: test_valkey.cpp
     config.data_dir = data;
     config.idle_after = 2s;
     config.reload_every = 1s;
@@ -332,6 +333,7 @@ TEST_CASE("without .NET, or with the port taken, the status says why") {
     std::string error;
     REQUIRE(save_app_config(app_config_file(data), app, error));
     RedisServiceConfig config;
+    config.server = RedisServer::Garnet;  // Valkey's test: test_valkey.cpp
     config.data_dir = data;
     RedisService service(config, SecretStore(data));
     service.reload();
@@ -347,6 +349,7 @@ TEST_CASE("without .NET, or with the port taken, the status says why") {
     // Not installed: no port held.
     const test_util::TempDir empty;
     RedisServiceConfig none;
+    none.server = RedisServer::Garnet;
     none.data_dir = empty.path();
     RedisService nothing(none, SecretStore(empty.path()));
     nothing.reload();

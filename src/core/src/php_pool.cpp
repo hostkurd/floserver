@@ -230,6 +230,9 @@ PhpIniResult make_php_ini(const fs::path& php_dir, const PhpIniSettings& setting
     for (const std::string& e : settings.extensions) {
         const fs::path so = php_dir / "ext" / path_from_utf8(e + ".so");
         std::error_code ec;
+        if (!settings.redis_extension.empty() && so == settings.redis_extension) {
+            continue;  // loaded once, below (D39.5)
+        }
         if (fs::is_regular_file(so, ec)) {
             ini << (e == "xdebug" ? "zend_extension = " : "extension = ") << ini_path(so) << "\n";
         } else if (known && std::find(built_in.begin(), built_in.end(), e) == built_in.end()) {
