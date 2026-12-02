@@ -55,6 +55,9 @@ struct RedisServiceConfig {
     std::function<bool(const std::function<void(AppConfig&)>& change, std::string& error)> change_config;
     // Garnet on Windows, Valkey elsewhere (D39); tests choose.
     RedisServer server = kDefaultRedisServer;
+    // Valkey: how long a script that changed keys (SCRIPT KILL can't end
+    // it) may hold everything before Valkey is stopped without a save.
+    std::chrono::seconds unkillable_limit{60};
 };
 
 class RedisService {
@@ -176,6 +179,7 @@ private:
     std::atomic<bool> keys_dirty_{false};
     std::atomic<bool> refreshing_{false};
     std::atomic<bool> busy_checking_{false};  // Valkey: a script past its time is being looked for
+    std::optional<std::chrono::steady_clock::time_point> unkillable_since_;  // end_busy_script() only
     std::atomic<bool> stopping_{false};
 };
 

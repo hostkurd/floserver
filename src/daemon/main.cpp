@@ -1356,7 +1356,8 @@ struct Service {
     }
 
     // Redis's .env lines (D30) for a project with "redis": true while Garnet
-    // is installed: phpredis when the project's PHP has its DLL, else predis.
+    // (Valkey off Windows, D39) is installed: phpredis when the project's
+    // PHP has it, else predis.
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> redis_env_lines(
         const std::string& name, const floserver::core::ProjectConfig& config) const {
         namespace core = floserver::core;
@@ -1421,9 +1422,11 @@ struct Service {
         }
         if (r.method == "redis.password") {
             if (!redis->port()) {
+                const std::string runtime(core::redis_server_runtime(core::kDefaultRedisServer));
                 return protocol::make_error(r.id, "not_installed",
-                                            "Redis (Garnet) isn't installed: download it in Settings → Runtimes "
-                                            "(or: flo install garnet)");
+                                            "Redis (" + std::string(core::redis_server_name(core::kDefaultRedisServer)) +
+                                                ") isn't installed: download it in Settings → Runtimes (or: flo install " +
+                                                runtime + ")");
             }
             std::string why;
             const auto password = redis->password(why);

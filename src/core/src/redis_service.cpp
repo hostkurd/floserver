@@ -728,10 +728,11 @@ void RedisService::tick(Clock::time_point now) {
             (void)ensure_running(ignored);
         });
     }
-    // Valkey: a relayed connection open and nothing heard for 5 s may be a
-    // script that never ends (Garnet stops its own after 5 s).
-    if (config_.server == RedisServer::Valkey && active_ > 0 && now - last_busy_check_ >= 5s &&
-        !busy_checking_.exchange(true)) {
+    // Valkey: a relayed connection open and nothing relayed for 5 s may be
+    // a script that never ends (Garnet stops its own after 5 s).
+    const auto quiet_since = Clock::time_point(Clock::duration(last_activity_.load()));
+    if (config_.server == RedisServer::Valkey && active_ > 0 && now - quiet_since >= 5s &&
+        now - last_busy_check_ >= 5s && !busy_checking_.exchange(true)) {
         last_busy_check_ = now;
         run_detached([this] {
             end_busy_script();
@@ -766,11 +767,46 @@ std::optional<RespReply> RedisService::command(const std::vector<std::string_vie
 void RedisService::end_busy_script() noexcept {
     try {
         const auto reply = command({"PING"}, 8s);
-        if (reply && reply->type == '-' && reply->text.starts_with("BUSY")) {
-            // A script, or a function: whichever runs; the other answers NOTBUSY.
-            (void)command({"SCRIPT", "KILL"}, kCommandLimit);
-            (void)command({"FUNCTION", "KILL"}, kCommandLimit);
+        if (!reply || reply->type != '-' || !reply->text.starts_with("BUSY")) {
+            unkillable_since_.reset();
+            return;
         }
+        // A script, or a function: whichever runs; the other answers NOTBUSY.
+        const auto script = command({"SCRIPT", "KILL"}, kCommandLimit);
+        const auto function = command({"FUNCTION", "KILL"}, kCommandLimit);
+        const auto unkillable = [](const std::optional<RespReply>& r) {
+            return r && r->type == '-' && r->text.starts_with("UNKILLABLE");
+        };
+        if (!unkillable(script) && !unkillable(function)) {
+            unkillable_since_.reset();
+            return;
+        }
+        // One that has changed keys can't be killed, and Valkey answers
+        // nothing else until it ends: after a minute it's stopped without a
+        // save (SAVE would wait behind the script too).
+        const auto now = Clock::now();
+        if (!unkillable_since_) {
+            unkillable_since_ = now;
+        }
+        if (now - *unkillable_since_ < config_.unkillable_limit) {
+            return;
+        }
+        unkillable_since_.reset();
+        std::unique_ptr<ChildProcess> stuck;
+        {
+            const std::lock_guard lock(mutex_);
+            if (state_ != State::Running || !process_) {
+                return;
+            }
+            stuck = std::move(process_);
+            ++killing_;
+            state_ = State::Saving;
+            error_ = "a Lua script that changed keys ran too long: Valkey was stopped, so changes since its last "
+                     "save are lost";
+            save_error_ = error_;
+            save_status_locked();
+        }
+        kill_and_note(std::move(stuck), false);
     } catch (...) {  // NOLINT(bugprone-empty-catch): looked for again on a later tick
     }
 }

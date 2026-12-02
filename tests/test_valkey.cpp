@@ -197,6 +197,7 @@ TEST_CASE("the real Valkey behind the service, when it's on this machine") {
     config.idle_after = 2s;
     config.reload_every = 1s;
     config.first_bytes_limit = 2000ms;
+    config.unkillable_limit = 3s;
     RedisService service(config, SecretStore(data));
     service.start();
     INFO(service.status().dump(2));
@@ -271,6 +272,20 @@ TEST_CASE("the real Valkey behind the service, when it's on this machine") {
         REQUIRE(r.size() == 2);
         CHECK(r[1].starts_with("-"));
         CHECK(std::chrono::steady_clock::now() - started < 30s);
+        r = replies(talk(*port, resp_command({"AUTH", *password}) + resp_command({"PING"}), 2));
+        REQUIRE(r.size() == 2);
+        CHECK(r[1] == "+PONG");
+    }
+    // One that changed a key can't be killed: Valkey is stopped after the
+    // limit (no save), the status says so, and the next client wakes it.
+    {
+        const auto started = std::chrono::steady_clock::now();
+        (void)talk(*port, resp_command({"AUTH", *password}) +
+                              resp_command({"EVAL", "redis.call('set','stuck','1') while true do end", "0"}),
+                   2, 60s);
+        CHECK(std::chrono::steady_clock::now() - started < 45s);
+        CHECK(eventually([&] { return service.status().value("error", std::string()).find("ran too long") != std::string::npos; }));
+        CHECK(service.status().value("save_error", std::string()).find("ran too long") != std::string::npos);
         r = replies(talk(*port, resp_command({"AUTH", *password}) + resp_command({"PING"}), 2));
         REQUIRE(r.size() == 2);
         CHECK(r[1] == "+PONG");
