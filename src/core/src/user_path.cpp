@@ -262,6 +262,7 @@ std::string shell_block(const fs::path& dir, bool fish) {
 
 PathChange add_to_shell_files(const fs::path& home, const fs::path& dir, bool mac, std::string& error) {
     bool changed = false;
+    bool any = false;  // a file has the block, now or already
     error.clear();
     // A file that can't be changed (a read-only link into /nix/store, say)
     // is left; the others are still done, and `error` names it.
@@ -277,6 +278,7 @@ PathChange add_to_shell_files(const fs::path& home, const fs::path& dir, bool ma
         }
         const std::string& text = *read;
         if (text.find(block) != std::string::npos) {
+            any = true;
             continue;
         }
         bool had = false;
@@ -307,9 +309,10 @@ PathChange add_to_shell_files(const fs::path& home, const fs::path& dir, bool ma
             }
         }
         changed = true;
+        any = true;
     }
-    if (!changed && !error.empty()) {
-        return PathChange::Failed;
+    if (!any) {
+        return PathChange::Failed;  // no file has it: `error` says why
     }
     return changed ? PathChange::Done : PathChange::AlreadyDone;
 }

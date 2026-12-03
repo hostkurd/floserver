@@ -188,6 +188,9 @@ TEST_CASE("shell start files: a file that can't be written is left, the others d
     CHECK(error.find(".bashrc was left as it is") != std::string::npos);
     CHECK(test_util::read_file(home / ".profile").find("# >>> FloServer") != std::string::npos);
     CHECK(test_util::read_file(home / ".bashrc") == "# read-only\n");
+    // Again: the others have it already, the note stays.
+    CHECK(add_to_shell_files(home, home / "bin", false, error) == PathChange::AlreadyDone);
+    CHECK(error.find(".bashrc was left as it is") != std::string::npos);
     fs::permissions(home / ".bashrc", fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
 }
 #endif
