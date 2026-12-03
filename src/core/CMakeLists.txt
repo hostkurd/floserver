@@ -67,6 +67,7 @@ add_library(floserver_core STATIC
     src/runtime_store.cpp
     src/shim.cpp
     src/user_path.cpp
+    src/autostart.cpp
     src/service_client.cpp
     src/sha256.cpp
     src/version.cpp

@@ -12,6 +12,7 @@
 #include "floserver/core/project_config.h"
 #include "floserver/core/process.h"
 #include "floserver/core/shim.h"
+#include "floserver/core/autostart.h"
 #include "floserver/core/user_path.h"
 #include "floserver/core/version.h"
 #include "floserver/core/service_client.h"
@@ -95,6 +96,9 @@ void print_help(std::ostream& out) {
         << "  check [folder]             Check the floserver.json for a project\n"
         << "  studio [project|folder]    Open a FloCMS project in FloCMS Studio\n"
         << "  shims [install|remove]     php, node, npm, composer, python, bun, deno... in your terminal, at each project's version\n"
+#if !defined(_WIN32) && !defined(__APPLE__)
+        << "  autostart [on|off]         Start FloServer when you log in (a systemd user service)\n"
+#endif
         << "  mcp                        For AI coding tools: a read-only MCP server on stdin/stdout\n"
         << "                             (Claude Code: claude mcp add floserver -- flo mcp)\n"
         << "  version                    Show the version\n"
@@ -1207,6 +1211,57 @@ void print_shadowed(const fs::path& dir) {
     }
 }
 
+// flo autostart [on|off] (D36.12): FloServer started at login, off Windows
+// (there it's the window's Settings → Start with Windows).
+int autostart(const std::vector<std::string>& args) {
+    namespace core = floserver::core;
+#ifdef _WIN32
+    (void)args;
+    std::cout << "On Windows: FloServer's window, Settings → General → Start with Windows.\n";
+    return 0;
+#elif defined(__APPLE__)
+    (void)args;
+    std::cout << "Starting at login comes with FloServer's macOS app.\n";
+    return 0;
+#else
+    const std::string action = args.size() > 1 ? args[1] : "";
+    std::string error;
+    if (action == "on") {
+        const auto daemon = core::sibling_program("floserverd");
+        std::error_code ec;
+        if (!daemon || !fs::is_regular_file(*daemon, ec)) {
+            std::cerr << "floserverd is missing next to this program.\n";
+            return 1;
+        }
+        const auto change = core::enable_autostart(fs::absolute(*daemon, ec), error);
+        if (change == core::AutostartChange::Failed) {
+            std::cerr << "Can't set FloServer to start at login: " << error << "\n";
+            return 1;
+        }
+        std::cout << (change == core::AutostartChange::Done ? "FloServer will start when you log in.\n"
+                                                            : "FloServer already starts when you log in.\n");
+        return 0;
+    }
+    if (action == "off") {
+        const auto change = core::disable_autostart(error);
+        if (change == core::AutostartChange::Failed) {
+            std::cerr << error << "\n";
+            return 1;
+        }
+        std::cout << "FloServer won't start at login" << (change == core::AutostartChange::Done ? "" : " (it didn't)")
+                  << ". It still starts when flo or the window needs it.\n";
+        return 0;
+    }
+    if (!action.empty()) {
+        std::cerr << "Usage: flo autostart [on|off]\n";
+        return 2;
+    }
+    std::cout << (core::autostart_enabled() ? "FloServer starts when you log in (flo autostart off to stop that).\n"
+                                            : "FloServer doesn't start at login (flo autostart on to change that).\n");
+    return 0;
+#endif
+}
+
 // The terminal shims (D10): the folder, its programs, and the user's PATH.
 int shims(const std::vector<std::string>& args) {
     namespace core = floserver::core;
@@ -1291,9 +1346,22 @@ int shims(const std::vector<std::string>& args) {
             std::cout << "Add this line to your shell's profile (~/.zshrc, ~/.bashrc):\n  export PATH=\""
                       << core::path_to_utf8(dir) << ":$PATH\"\n";
         } else {
+#ifdef _WIN32
             std::cout << (change == core::PathChange::Done ? "Added to your Path. " : "Already on your Path. ")
                       << "New terminals use them; one open now needs restarting.\n";
-            print_shadowed(dir);
+#else
+            // D36.11: a marked block in ~/.profile, ~/.bashrc, ~/.zshrc (and fish's conf.d).
+            std::cout << (change == core::PathChange::Done ? "Added to your shell's start files (~/.profile, ~/.bashrc"
+                                                           : "Already in your shell's start files (~/.profile, ~/.bashrc")
+                      << "...). New terminals use them first.\n";
+            if (!error.empty()) {
+                std::cout << "Note: " << error << ".\n";
+            }
+#endif
+#ifndef _WIN32
+            if (core::on_process_path(dir))  // this terminal's PATH: the start files aren't read yet
+#endif
+                print_shadowed(dir);
         }
         return 0;
     }
@@ -1311,6 +1379,9 @@ int shims(const std::vector<std::string>& args) {
         }
         std::cout << "The shims are removed" << (change == core::PathChange::Done ? ", and taken off your Path" : "")
                   << ".\n";
+        if (!error.empty()) {
+            std::cout << "Note: " << error << ": take FloServer's lines out of it yourself.\n";
+        }
         return 0;
     }
     if (!action.empty()) {
@@ -1320,7 +1391,11 @@ int shims(const std::vector<std::string>& args) {
     // What `php` (and the rest) would run here.
     std::cout << "Shims folder: " << shown(dir) << (core::on_user_path(dir) ? "  (on your Path)" : "  (not on your Path: flo shims install)")
               << "\n";
-    if (core::on_user_path(dir)) {
+    if (core::on_user_path(dir)
+#ifndef _WIN32
+        && core::on_process_path(dir)
+#endif
+    ) {
         print_shadowed(dir);
     }
     for (const std::string& name : core::shim_names()) {
@@ -2264,6 +2339,9 @@ int run_command(const std::vector<std::string>& args, const std::vector<fs::path
     }
     if (args[0] == "shims") {
         return shims(args);
+    }
+    if (args[0] == "autostart") {
+        return autostart(args);
     }
     if (args[0] == "check") {
         return check(paths.size() > 1 ? paths[1] : fs::current_path());
