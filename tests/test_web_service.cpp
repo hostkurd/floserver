@@ -18,6 +18,8 @@
 #include "floserver/core/request_log.h"
 #include "floserver/core/secret_store.h"
 #include "floserver/core/shared_sites.h"
+#include "floserver/core/trust_store.h"
+#include "floserver/core/user_path.h"
 #include "floserver/core/web_service.h"
 #include "floserver/core/web_settings.h"
 #include "test_util.h"
@@ -935,6 +937,37 @@ TEST_CASE("shared sites: the www folder at localhost/<folder>/ and <folder>.loca
     }
 }
 
+namespace {
+
+// HOME set to a folder of the test's own while it runs (Linux's trust
+// stores are under it), as it was afterwards.
+class HomeFor {
+public:
+    explicit HomeFor(const fs::path& home) {
+        fs::create_directories(home);
+        if (const char* old = std::getenv("HOME")) {  // NOLINT(concurrency-mt-unsafe): tests run one at a time
+            old_ = old;
+        }
+        ::setenv("HOME", home.c_str(), 1);  // NOLINT(concurrency-mt-unsafe): as above
+    }
+    ~HomeFor() {
+        if (old_) {
+            ::setenv("HOME", old_->c_str(), 1);  // NOLINT(concurrency-mt-unsafe): as above
+        } else {
+            ::unsetenv("HOME");  // NOLINT(concurrency-mt-unsafe): as above
+        }
+    }
+    HomeFor(const HomeFor&) = delete;
+    HomeFor& operator=(const HomeFor&) = delete;
+    HomeFor(HomeFor&&) = delete;
+    HomeFor& operator=(HomeFor&&) = delete;
+
+private:
+    std::optional<std::string> old_;
+};
+
+}  // namespace
+
 TEST_CASE("Settings > Ports & HTTPS with real nginx: the ports asked for, http to https, https://localhost/<folder>/") {
     const auto nginx = tool("FLOSERVER_TEST_NGINX", "/usr/sbin/nginx");
     const auto php = tool("FLOSERVER_TEST_PHP_CGI", "/usr/bin/php-cgi");
@@ -950,6 +983,17 @@ TEST_CASE("Settings > Ports & HTTPS with real nginx: the ports asked for, http t
     if (!ca) {
         MESSAGE("no certificate authority on this build (" << error << "); skipped");
         return;
+    }
+    // HTTPS is served once the CA is trusted (D36.7): trusted here in a
+    // home of the test's own (Chromium's NSS store, through certutil).
+    if (!first_on_path("certutil")) {
+        MESSAGE("certutil (libnss3-tools) isn't installed here; skipped");
+        return;
+    }
+    const HomeFor home(tmp.path() / "home");
+    {
+        bool cancelled = false;
+        REQUIRE_MESSAGE(trust_ca(ca->der, cancelled, error), error);
     }
     install_test_nginx(data, *nginx);
     fake_runtime(data, "php", "8.3.6", "nts");

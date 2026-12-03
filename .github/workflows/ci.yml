@@ -639,7 +639,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: .github/scripts/apt-install.sh ninja-build libssl-dev libcurl4-openssl-dev nginx-core php-cgi apache2 mariadb-server postgresql-16 && (sudo systemctl stop mariadb apache2 postgresql || true)
+        run: .github/scripts/apt-install.sh ninja-build libssl-dev libcurl4-openssl-dev nginx-core php-cgi apache2 mariadb-server postgresql-16 libnss3-tools && (sudo systemctl stop mariadb apache2 postgresql || true)
       # D31: the tests that run a Bun and a Deno dev server for real find
       # them on the PATH (or in FLOSERVER_TEST_BUN_DIR / FLOSERVER_TEST_DENO_DIR);
       # without them those tests skip. Each is one small download.
@@ -786,6 +786,28 @@ jobs:
           else
             echo "::notice title=Linux end to end::the live list has no Valkey yet: Redis not checked"
           fi
+          # D36.7: flo trust puts the CA in the browsers' store (NSS, through
+          # certutil), and the project is served over HTTPS with a
+          # certificate it signed.
+          out=$("$bin/flo" trust 2>&1) && rc=0 || rc=$?
+          [ $rc -eq 0 ] || fail "flo trust (exit $rc)" "$out"
+          db="$HOME/.local/share/pki/nssdb"
+          if [ -d "$HOME/.pki/nssdb" ]; then db="$HOME/.pki/nssdb"; fi
+          listed=$(certutil -d "sql:$db" -L 2>&1 || true)
+          grep -q "FloServer local CA" <<<"$listed" || fail "the CA in $db" "$out || $listed"
+          hport=$(sed -n 's|.*https://<project>\.localhost:\([0-9]*\).*|\1|p' <<<"$out" | head -1)
+          [ -n "$hport" ] || hport=443
+          ca=$(find "$FLOSERVER_DATA_DIR" -name ca.pem | head -1)
+          body=""
+          for i in $(seq 1 20); do
+            body=$(curl -sS --max-time 30 --cacert "$ca" --resolve "e2e-shop.localhost:$hport:127.0.0.1" "https://e2e-shop.localhost:$hport/tls" 2>&1 || true)
+            case "$body" in "shop 8.5."*) break ;; esac
+            sleep 1
+          done
+          case "$body" in "shop 8.5."*" /tls "*) ;; *) fail "https on $hport after flo trust (got '$body')" "$out || $(diagnostics)" ;; esac
+          run "flo untrust" "$bin/flo" untrust
+          listed=$(certutil -d "sql:$db" -L 2>&1 || true)
+          ! grep -q "FloServer local CA" <<<"$listed" || fail "the CA left in $db after flo untrust" "$listed"
           # Stopping waits for the service; then nothing of it is left: no
           # floserverd, nothing from the data folder, the port free.
           run "flo service stop" "$bin/flo" service stop

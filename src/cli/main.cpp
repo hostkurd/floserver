@@ -92,6 +92,9 @@ void print_help(std::ostream& out) {
         << "  redis                      Redis (Garnet on Windows, Valkey elsewhere): its state, address, keys\n"
         << "  redis flush [--yes]        Delete every key on the shared Redis server\n"
         << "  trust                      Let your browsers trust FloServer's HTTPS certificates\n"
+#if !defined(_WIN32) && !defined(__APPLE__)
+        << "  trust --system             ...and curl, PHP and Node too (the system's store; asks for your password)\n"
+#endif
         << "  untrust                    Remove FloServer's certificate authority\n"
         << "  check [folder]             Check the floserver.json for a project\n"
         << "  studio [project|folder]    Open a FloCMS project in FloCMS Studio\n"
@@ -1099,7 +1102,7 @@ std::optional<std::vector<std::uint8_t>> ca_der(const nlohmann::json& ca) {
 
 // Makes the CA (in the service) and adds it to the user's trust store here,
 // in the foreground, because Windows asks the user to confirm.
-int trust() {
+int trust([[maybe_unused]] bool system) {
     auto client = connect_or_start(std::chrono::seconds(30));
     if (!client) {
         return 1;
@@ -1117,8 +1120,12 @@ int trust() {
     const std::string name = text_of(ca, "common_name");
     switch (floserver::core::ca_trust_state(*der)) {
         case floserver::core::TrustState::Trusted:
+#ifdef _WIN32
             std::cout << name << " is already trusted.\n";
             return 0;
+#else
+            break;  // Linux: a Firefox profile made since may still need it
+#endif
         case floserver::core::TrustState::Unsupported:
             std::cout << "On this system, add " << text_of(ca, "path")
                       << " to your browser's or system's trusted certificates by hand.\n";
@@ -1126,16 +1133,42 @@ int trust() {
         case floserver::core::TrustState::NotTrusted:
             break;
     }
+#ifdef _WIN32
     std::cout << "Adding " << name << " to your certificates.\n"
               << "Windows will ask you to confirm; the prompt names \"" << name << "\".\n"
               << "It can only sign localhost names, so it can't be used for any real website.\n";
+#else
+    // D36.7: the browsers' own stores (no password), then the system's if asked.
+    std::cout << "Adding " << name << " to your browsers' certificates (Chrome, Chromium, Edge, Firefox).\n"
+              << "It can only sign localhost names, so it can't be used for any real website.\n";
+#endif
     bool cancelled = false;
     std::string error;
-    if (!floserver::core::trust_ca(*der, cancelled, error)) {
+    const bool browsers = floserver::core::trust_ca(*der, cancelled, error);
+#if defined(_WIN32) || defined(__APPLE__)
+    if (!browsers) {
         std::cerr << (cancelled ? "Not added: you said no. Run flo trust again when you're ready.\n"
                                 : "Not added: " + error + "\n");
         return 1;
     }
+#else
+    if (!browsers) {
+        std::cerr << "Not added to the browsers: " << error << "\n";
+    } else if (!error.empty()) {
+        std::cout << "Note: not added to every browser store: " << error << ".\n";
+    }
+    if (system) {
+        std::cout << "Adding it to the system's certificates too, for curl, PHP and Node: the system asks for your "
+                     "password.\n";
+        if (!floserver::core::trust_ca_system(*der, cancelled, error)) {
+            std::cerr << "Not added to the system's certificates: " << error << ". Run flo trust --system again.\n";
+            return 1;
+        }
+    }
+    if (!browsers && !system) {
+        return 1;
+    }
+#endif
     const auto web = client->call("web.reload");  // projects switch to https now
     const nlohmann::json nginx =
         web && web->ok && web->result.contains("nginx") ? web->result.at("nginx") : nlohmann::json::object();
@@ -1149,7 +1182,13 @@ int trust() {
         std::cout << "Done. Browsers accept https://<project>.localhost" << (port == 443U ? "" : ":" + std::to_string(port))
                   << " now (restart a browser that was open).\n";
     }
+#ifdef _WIN32
     std::cout << "Firefox: if it still warns, open about:config and set security.enterprise_roots.enabled to true.\n";
+#elif !defined(__APPLE__)
+    if (!system && !floserver::core::ca_in_system_store(*der)) {
+        std::cout << "For curl, PHP and Node too: flo trust --system (asks for your password).\n";
+    }
+#endif
     return 0;
 }
 
@@ -2313,8 +2352,8 @@ int run_command(const std::vector<std::string>& args, const std::vector<fs::path
     if (args[0] == "use") {
         return use(args);
     }
-    if (args[0] == "trust" && args.size() == 1) {
-        return trust();
+    if (args[0] == "trust" && (args.size() == 1 || (args.size() == 2 && args[1] == "--system"))) {
+        return trust(args.size() == 2);
     }
     if (args[0] == "untrust" && args.size() == 1) {
         return untrust();
