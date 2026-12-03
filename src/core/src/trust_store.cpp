@@ -292,7 +292,9 @@ std::optional<Run> certutil(const std::vector<std::string>& args) {
         return std::nullopt;
     }
     std::array<int, 2> pipe_fds{};
-    if (pipe(pipe_fds.data()) != 0) {
+    // Close-on-exec: a program started meanwhile by another thread doesn't
+    // keep its write end open (certutil gets it through dup2).
+    if (pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
         return std::nullopt;
     }
     posix_spawn_file_actions_t actions{};
@@ -607,8 +609,9 @@ bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::st
     // One prompt: a shell, run as root, that writes the certificate (in the
     // script itself: a file of this user's could be swapped first) and
     // rebuilds the store. The PEM is base64 lines; the paths are fixed.
-    std::string script = "umask 022 && printf '%s' '" + pem_of(der) + "' > '" + store->file.string() + "' && '" +
-                         store->rebuild.front() + "'";
+    // rm first: a link planted at the file's place isn't followed.
+    std::string script = "umask 022 && /bin/rm -f '" + store->file.string() + "' && printf '%s' '" + pem_of(der) +
+                         "' > '" + store->file.string() + "' && '" + store->rebuild.front() + "'";
     for (std::size_t i = 1; i < store->rebuild.size(); ++i) {
         script += " " + store->rebuild[i];
     }
