@@ -793,7 +793,8 @@ jobs:
           [ $rc -eq 0 ] || fail "flo trust (exit $rc)" "$out"
           db="$HOME/.local/share/pki/nssdb"
           if [ -d "$HOME/.pki/nssdb" ]; then db="$HOME/.pki/nssdb"; fi
-          certutil -d "sql:$db" -L | grep -q "FloServer local CA" || fail "the CA in $db" "$out"
+          listed=$(certutil -d "sql:$db" -L 2>&1 || true)
+          grep -q "FloServer local CA" <<<"$listed" || fail "the CA in $db" "$out || $listed"
           hport=$(sed -n 's|.*https://<project>\.localhost:\([0-9]*\).*|\1|p' <<<"$out" | head -1)
           [ -n "$hport" ] || hport=443
           ca=$(find "$FLOSERVER_DATA_DIR" -name ca.pem | head -1)
@@ -805,6 +806,8 @@ jobs:
           done
           case "$body" in "shop 8.5."*" /tls "*) ;; *) fail "https on $hport after flo trust (got '$body')" "$out || $(diagnostics)" ;; esac
           run "flo untrust" "$bin/flo" untrust
+          listed=$(certutil -d "sql:$db" -L 2>&1 || true)
+          ! grep -q "FloServer local CA" <<<"$listed" || fail "the CA left in $db after flo untrust" "$listed"
           # Stopping waits for the service; then nothing of it is left: no
           # floserverd, nothing from the data folder, the port free.
           run "flo service stop" "$bin/flo" service stop

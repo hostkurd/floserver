@@ -15,11 +15,23 @@
 #include "floserver/core/process.h"
 #include "floserver/core/user_path.h"
 
-#include <cstdlib>  // mkdtemp
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>  // mkdtemp
+#include <mutex>
 #include <optional>
 #include <string_view>
+
+extern char** environ;  // NOLINT(readability-redundant-declaration): not every libc's unistd.h declares it
 #endif
 
 namespace floserver::core {
@@ -241,8 +253,8 @@ std::optional<fs::path> home_dir() {
     return path_from_utf8(*home);
 }
 
-// A folder only this user can read, for the certificate certutil and
-// pkexec read; removed with it.
+// A folder only this user can read, for the certificate certutil reads;
+// removed with it.
 class PrivateTemp {
 public:
     PrivateTemp() {
@@ -267,13 +279,87 @@ private:
     fs::path dir_;
 };
 
-std::optional<int> certutil(const std::vector<std::string>& args, std::string& error) {
+// certutil with `args`: its exit code and what it printed (standard output
+// only; nothing on standard input). Nothing when it couldn't run or took
+// more than 30 s (then it's ended).
+struct Run {
+    int code = -1;
+    std::string out;
+};
+std::optional<Run> certutil(const std::vector<std::string>& args) {
     const auto program = first_on_path("certutil");
     if (!program) {
-        error = "certutil";
         return std::nullopt;
     }
-    return run_and_wait(*program, args, 30s, error);
+    std::array<int, 2> pipe_fds{};
+    if (pipe(pipe_fds.data()) != 0) {
+        return std::nullopt;
+    }
+    posix_spawn_file_actions_t actions{};
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], 1);
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+    posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+    std::vector<std::string> all = {program->string()};
+    all.insert(all.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(all.size() + 1);
+    for (std::string& a : all) {
+        argv.push_back(a.data());
+    }
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, program->c_str(), &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipe_fds[1]);
+    if (rc != 0) {
+        close(pipe_fds[0]);
+        return std::nullopt;
+    }
+    Run run;
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    std::array<char, 4096> buf{};
+    bool timed_out = false;
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            timed_out = true;
+            break;
+        }
+        pollfd p{pipe_fds[0], POLLIN, 0};
+        const int ready = poll(&p, 1, static_cast<int>(left.count()));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            timed_out = ready == 0;
+            break;
+        }
+        const ssize_t n = read(pipe_fds[0], buf.data(), buf.size());
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        if (run.out.size() < std::size_t{4} * 1024 * 1024) {
+            run.out.append(buf.data(), static_cast<std::size_t>(n));
+        }
+    }
+    close(pipe_fds[0]);
+    if (timed_out) {
+        kill(pid, SIGKILL);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (timed_out) {
+        return std::nullopt;
+    }
+    run.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return run;
 }
 
 std::string missing_certutil() {
@@ -282,10 +368,82 @@ std::string missing_certutil() {
            " (then run flo trust again)";
 }
 
-bool nss_has(const fs::path& db, const std::string& nick) {
-    std::string error;
-    const auto code = certutil({"-d", "sql:" + db.string(), "-L", "-n", nick}, error);
-    return code && *code == 0;
+std::string db_arg(const fs::path& db) { return "sql:" + db.string(); }
+
+// An entry of a store: its name and its trust ("C,," ...).
+struct NssEntry {
+    std::string nickname;
+    std::string trust;
+};
+
+// The store's entries (certutil -L's table), or nothing when it can't be read.
+std::optional<std::vector<NssEntry>> nss_entries(const fs::path& db) {
+    const auto run = certutil({"-d", db_arg(db), "-L"});
+    if (!run || run->code != 0) {
+        return std::nullopt;
+    }
+    std::vector<NssEntry> out;
+    std::size_t start = 0;
+    while (start < run->out.size()) {
+        const auto end = run->out.find('\n', start);
+        std::string line = run->out.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        start = end == std::string::npos ? run->out.size() : end + 1;
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\r')) {
+            line.pop_back();
+        }
+        const auto gap = line.find_last_of(' ');
+        if (gap == std::string::npos) {
+            continue;
+        }
+        const std::string trust = line.substr(gap + 1);
+        std::string nick = line.substr(0, gap);
+        while (!nick.empty() && nick.back() == ' ') {
+            nick.pop_back();
+        }
+        // The header lines have no "x,y,z" trust column.
+        if (nick.empty() || std::count(trust.begin(), trust.end(), ',') != 2 || nick == "Certificate Nickname") {
+            continue;
+        }
+        out.push_back({nick, trust});
+    }
+    return out;
+}
+
+// FloServer's CA in the store under whatever name it has there (a copy
+// imported by hand counts), found by its bytes.
+struct Found {
+    bool readable = false;
+    std::optional<NssEntry> entry;
+};
+Found nss_find(const fs::path& db, std::span<const std::uint8_t> der) {
+    Found f;
+    const auto entries = nss_entries(db);
+    if (!entries) {
+        return f;
+    }
+    f.readable = true;
+    const std::string want(reinterpret_cast<const char*>(der.data()), der.size());
+    for (const NssEntry& e : *entries) {
+        const auto raw = certutil({"-d", db_arg(db), "-L", "-n", e.nickname, "-r"});
+        if (raw && raw->code == 0 && raw->out == want) {
+            f.entry = e;
+            return f;
+        }
+    }
+    return f;
+}
+
+// Trusted to issue server certificates: a C in the trust's first (SSL) part.
+bool ssl_trusted(const std::string& trust) {
+    const std::string ssl = trust.substr(0, trust.find(','));
+    return ssl.find('C') != std::string::npos;
+}
+
+// Chromium's store as its browsers use it: the old folder while it's
+// there, else the one Chromium uses since M146.
+fs::path chromium_db(const fs::path& home) {
+    std::error_code ec;
+    return fs::exists(home / ".pki" / "nssdb", ec) ? home / ".pki" / "nssdb" : home / ".local" / "share" / "pki" / "nssdb";
 }
 
 }  // namespace
@@ -293,19 +451,15 @@ bool nss_has(const fs::path& db, const std::string& nick) {
 std::vector<NssDatabase> nss_databases(const fs::path& home) {
     std::vector<NssDatabase> out;
     std::error_code ec;
-    // Chromium (and Chrome, Edge, Brave...): its old folder while it's
-    // there, else the one it uses since M146.
-    if (fs::exists(home / ".pki" / "nssdb", ec)) {
-        out.push_back({home / ".pki" / "nssdb", true});
-    } else {
-        fs::path data = home / ".local" / "share";
-        if (const auto xdg = get_env("XDG_DATA_HOME"); xdg && !xdg->empty() && xdg->front() == '/') {
-            data = path_from_utf8(*xdg);
-        }
-        out.push_back({data / "pki" / "nssdb", true});
+    out.push_back({chromium_db(home), true});
+    // Chromium as a snap (Ubuntu's), with its own store once it has run.
+    if (fs::is_regular_file(home / "snap" / "chromium" / "current" / ".pki" / "nssdb" / "cert9.db", ec)) {
+        out.push_back({home / "snap" / "chromium" / "current" / ".pki" / "nssdb", false});
     }
-    // Firefox: each profile with a cert9.db (packaged, snap, flatpak).
-    for (const fs::path& root : {home / ".mozilla" / "firefox", home / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+    // Firefox: each profile with a cert9.db (packaged, the XDG folder since
+    // Firefox 147, snap, flatpak).
+    for (const fs::path& root : {home / ".mozilla" / "firefox", home / ".config" / "mozilla" / "firefox",
+                                 home / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
                                  home / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox"}) {
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code e;
@@ -324,8 +478,10 @@ bool ca_in_system_store(std::span<const std::uint8_t> der) {
 }
 
 TrustState ca_trust_state(std::span<const std::uint8_t> der) {
-    // Trusted when Chromium's store has it (browsers are what HTTPS is for),
-    // or the system's does.
+    // Trusted when Chromium's store trusts it (browsers are what HTTPS is
+    // for), or the system's store has it. The service asks every few
+    // seconds: the answer is kept while Chromium's store file is unchanged,
+    // and a store that can't be read just now keeps the last answer.
     if (ca_in_system_store(der)) {
         return TrustState::Trusted;
     }
@@ -333,18 +489,37 @@ TrustState ca_trust_state(std::span<const std::uint8_t> der) {
     if (!home || !first_on_path("certutil")) {
         return TrustState::NotTrusted;
     }
-    const std::string nick = nss_nickname(der);
-    for (const NssDatabase& db : nss_databases(*home)) {
-        std::error_code ec;
-        if (db.chromium && fs::exists(db.dir, ec) && nss_has(db.dir, nick)) {
-            return TrustState::Trusted;
+    const fs::path db = chromium_db(*home);
+    std::error_code ec;
+    const auto stamp = fs::last_write_time(db / "cert9.db", ec);
+    if (ec) {
+        return TrustState::NotTrusted;  // no store yet
+    }
+    static std::mutex m;
+    static std::string last_key;
+    static std::optional<TrustState> last;
+    const std::string key = nss_nickname(der) + "|" + db.string() + "|" +
+                            std::to_string(stamp.time_since_epoch().count());
+    {
+        const std::lock_guard lock(m);
+        if (last && last_key == key) {
+            return *last;
         }
     }
-    return TrustState::NotTrusted;
+    const Found found = nss_find(db, der);
+    const std::lock_guard lock(m);
+    if (!found.readable) {
+        return last.value_or(TrustState::NotTrusted);
+    }
+    const TrustState state = found.entry && ssl_trusted(found.entry->trust) ? TrustState::Trusted : TrustState::NotTrusted;
+    last = state;
+    last_key = key;
+    return state;
 }
 
 bool trust_ca(std::span<const std::uint8_t> der, bool& cancelled, std::string& error) {
     cancelled = false;
+    error.clear();
     const auto home = home_dir();
     if (!home) {
         error = "HOME isn't set";
@@ -364,30 +539,54 @@ bool trust_ca(std::span<const std::uint8_t> der, bool& cancelled, std::string& e
         return false;
     }
     const std::string nick = nss_nickname(der);
+    bool chromium_ok = false;
+    std::string notes;
+    const auto note = [&notes](const fs::path& db, const std::string& why) {
+        notes += (notes.empty() ? "" : "; ") + db.string() + ": " + why;
+    };
+    // Each store on its own: one that fails (a Firefox profile with a
+    // Primary Password) doesn't stop the others.
     for (const NssDatabase& db : nss_databases(*home)) {
         std::error_code ec;
         if (db.chromium && !fs::exists(db.dir / "cert9.db", ec)) {
             // Chromium's store isn't made yet: made as Chromium would, owner-only.
             fs::create_directories(db.dir, ec);
             fs::permissions(db.dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-            const auto made = certutil({"-d", "sql:" + db.dir.string(), "-N", "--empty-password"}, error);
-            if (!made || *made != 0) {
-                error = "can't make the browser certificate store " + db.dir.string();
-                return false;
+            const auto made = certutil({"-d", db_arg(db.dir), "-N", "--empty-password"});
+            if (!made || made->code != 0) {
+                note(db.dir, "the store couldn't be made");
+                continue;
             }
         }
-        if (nss_has(db.dir, nick)) {
+        const Found found = nss_find(db.dir, der);
+        if (!found.readable) {
+            note(db.dir, "it can't be read");
             continue;
         }
-        // C,,: trusted to issue server certificates (its own name
-        // constraints keep that to localhost names).
-        const auto added = certutil({"-d", "sql:" + db.dir.string(), "-A", "-t", "C,,", "-n", nick, "-i", pem.string()}, error);
-        if (!added || *added != 0) {
-            error = "certutil couldn't add it to " + db.dir.string() + (db.chromium ? "" : " (is Firefox running?)");
-            return false;
+        if (found.entry && ssl_trusted(found.entry->trust)) {
+            chromium_ok = chromium_ok || db.chromium;
+            continue;
         }
+        // There but not trusted (turned off, or left by a failed add): its
+        // trust set again. Not there: added. C,,: trusted to issue server
+        // certificates (its own name constraints keep that to localhost).
+        const auto run = found.entry ? certutil({"-d", db_arg(db.dir), "-M", "-n", found.entry->nickname, "-t", "C,,"})
+                                     : certutil({"-d", db_arg(db.dir), "-A", "-t", "C,,", "-n", nick, "-i", pem.string()});
+        const Found after = nss_find(db.dir, der);
+        if (!run || run->code != 0 || !after.entry || !ssl_trusted(after.entry->trust)) {
+            if (!found.entry && after.entry) {
+                (void)certutil({"-d", db_arg(db.dir), "-D", "-n", after.entry->nickname});  // no half-added copy
+            }
+            note(db.dir, db.chromium ? "certutil couldn't add it" : "certutil couldn't add it (a Firefox Primary Password?)");
+            continue;
+        }
+        chromium_ok = chromium_ok || db.chromium;
     }
-    return true;
+    error = notes;
+    if (!chromium_ok) {
+        error = "it couldn't be added to Chromium's store (" + notes + ")";
+    }
+    return chromium_ok;
 }
 
 bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::string& error) {
@@ -401,32 +600,17 @@ bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::st
         return true;
     }
     const auto pkexec = system_program({"/usr/bin/pkexec"});
-    const auto install = system_program({"/usr/bin/install", "/bin/install"});
-    const fs::path rebuild = store->rebuild.front();
-    if (!pkexec || !install) {
-        error = std::string(!pkexec ? "pkexec (polkit)" : "install") + " isn't installed in its system folder";
+    if (!pkexec) {
+        error = "pkexec (polkit) isn't installed";
         return false;
     }
-    const PrivateTemp temp;
-    const fs::path pem = temp.dir() / "ca.pem";
-    if (temp.dir().empty() || !write_private_file_atomically(pem, pem_of(der), error)) {
-        error = error.empty() ? "can't make a private temporary folder" : error;
-        return false;
-    }
-    // The temporary folder is this user's alone (0700): nobody can swap the
-    // file before root copies it. root reads it anyway.
-    // One prompt: a shell that copies it in and rebuilds the store; every
-    // path in it is one FloServer chose (no spaces or quotes).
-    std::string script = "'" + install->string() + "' -m 0644 '" + pem.string() + "' '" + store->file.string() + "' && '" +
-                         rebuild.string() + "'";
+    // One prompt: a shell, run as root, that writes the certificate (in the
+    // script itself: a file of this user's could be swapped first) and
+    // rebuilds the store. The PEM is base64 lines; the paths are fixed.
+    std::string script = "umask 022 && printf '%s' '" + pem_of(der) + "' > '" + store->file.string() + "' && '" +
+                         store->rebuild.front() + "'";
     for (std::size_t i = 1; i < store->rebuild.size(); ++i) {
         script += " " + store->rebuild[i];
-    }
-    for (const std::string& part : {pem.string(), install->string(), rebuild.string()}) {
-        if (part.find('\'') != std::string::npos) {
-            error = "an unexpected character in " + part;
-            return false;
-        }
     }
     const auto code = run_and_wait(*pkexec, {"/bin/sh", "-c", script}, 300s, error);
     if (!code) {
@@ -437,7 +621,7 @@ bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::st
         error = cancelled ? "you said no to the password prompt" : "the system didn't allow it";
         return false;
     }
-    if (*code != 0) {
+    if (*code != 0 || !ca_in_system_store(der)) {
         error = "adding it to the system's store failed (exit " + std::to_string(*code) + ")";
         return false;
     }
@@ -446,37 +630,51 @@ bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::st
 
 bool untrust_ca(std::span<const std::uint8_t> der, bool& cancelled, std::string& error) {
     cancelled = false;
-    if (const auto home = home_dir(); home && first_on_path("certutil")) {
-        const std::string nick = nss_nickname(der);
-        for (const NssDatabase& db : nss_databases(*home)) {
+    if (const auto home = home_dir()) {
+        std::vector<NssDatabase> dbs = nss_databases(*home);
+        // Both of Chromium's folders: it may have been added to the other one.
+        dbs.push_back({home->string() + "/.local/share/pki/nssdb", false});
+        dbs.push_back({home->string() + "/.pki/nssdb", false});
+        bool any = false;
+        for (const NssDatabase& db : dbs) {
             std::error_code ec;
-            if (!fs::exists(db.dir, ec)) {
+            if (!fs::exists(db.dir / "cert9.db", ec)) {
                 continue;
             }
-            // Every copy under that name (certutil deletes one at a time).
-            for (int i = 0; i < 8 && nss_has(db.dir, nick); ++i) {
-                std::string ignored;
-                (void)certutil({"-d", "sql:" + db.dir.string(), "-D", "-n", nick}, ignored);
+            any = true;
+            if (!first_on_path("certutil")) {
+                error = missing_certutil();
+                return false;
             }
-            if (nss_has(db.dir, nick)) {
-                error = "certutil couldn't remove it from " + db.dir.string() + (db.chromium ? "" : " (is Firefox running?)");
+            // Every copy, whatever its name (8 at most).
+            for (int i = 0; i < 8; ++i) {
+                const Found found = nss_find(db.dir, der);
+                if (!found.entry) {
+                    break;
+                }
+                (void)certutil({"-d", db_arg(db.dir), "-D", "-n", found.entry->nickname});
+            }
+            if (nss_find(db.dir, der).entry) {
+                error = "certutil couldn't remove it from " + db.dir.string();
                 return false;
             }
         }
+        (void)any;
     }
     const auto store = system_store();
     std::error_code ec;
     if (store && fs::exists(store->file, ec)) {
-        const auto pkexec = system_program({"/usr/bin/pkexec"});
-        if (!pkexec) {
-            error = "remove " + store->file.string() + " as root, then run " + store->rebuild.front();
+        const SystemStore& st = *store;
+        const fs::path pkexec = system_program({"/usr/bin/pkexec"}).value_or(fs::path());
+        if (pkexec.empty()) {
+            error = "remove " + st.file.string() + " as root, then run " + st.rebuild.front();
             return false;
         }
-        std::string script = "/bin/rm -f '" + store->file.string() + "' && '" + store->rebuild.front() + "'";
-        for (std::size_t i = 1; i < store->rebuild.size(); ++i) {
-            script += " " + store->rebuild[i];
+        std::string script = "/bin/rm -f '" + st.file.string() + "' && '" + st.rebuild.front() + "'";
+        for (std::size_t i = 1; i < st.rebuild.size(); ++i) {
+            script += " " + st.rebuild[i];
         }
-        const auto code = run_and_wait(*pkexec, {"/bin/sh", "-c", script}, 300s, error);
+        const auto code = run_and_wait(pkexec, {"/bin/sh", "-c", script}, 300s, error);
         if (!code || *code != 0) {
             cancelled = code && *code == 126;
             error = cancelled ? "you said no to the password prompt" : "removing it from the system's store failed";

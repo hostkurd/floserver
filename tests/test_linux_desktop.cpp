@@ -347,10 +347,38 @@ TEST_CASE("flo trust on Linux: the browsers' NSS stores, with NSS's certutil whe
     // Twice: no second copy, still fine.
     REQUIRE(trust_ca(ca->der, cancelled, error));
 
+    // A Firefox profile made since: the next flo trust adds it there too.
+    const fs::path later = home / ".config" / "mozilla" / "firefox" / "new.default";
+    fs::create_directories(later);
+    REQUIRE(std::system(("certutil -d sql:'" + later.string() + "' -N --empty-password").c_str()) == 0);  // NOLINT
+    REQUIRE(trust_ca(ca->der, cancelled, error));
+    CHECK(listed(later));
+
     REQUIRE_MESSAGE(untrust_ca(ca->der, cancelled, error), error);
     CHECK_FALSE(listed(chromium));
     CHECK_FALSE(listed(profile));
+    CHECK_FALSE(listed(later));
     CHECK(ca_trust_state(ca->der) == TrustState::NotTrusted);
     CHECK(untrust_ca(ca->der, cancelled, error));  // nothing left: fine
+
+    // Imported by hand under another name: recognised by its bytes (no
+    // second copy), and removed by untrust.
+    const auto run = [](const std::string& cmd) { return std::system(cmd.c_str()); };  // NOLINT
+    REQUIRE(run("certutil -d sql:'" + chromium.string() + "' -A -t 'C,,' -n 'Hand Imported' -i '" + ca->certificate.string() +
+                "'") == 0);
+    CHECK(ca_trust_state(ca->der) == TrustState::Trusted);
+    REQUIRE(trust_ca(ca->der, cancelled, error));
+    CHECK_FALSE(listed(chromium));  // not added again under FloServer's name
+    REQUIRE(untrust_ca(ca->der, cancelled, error));
+    CHECK(run("certutil -d sql:'" + chromium.string() + "' -L -n 'Hand Imported' >/dev/null 2>&1") != 0);
+
+    // There but not trusted (turned off in the browser, or left by a failed
+    // add): not trusted, and flo trust trusts it again.
+    REQUIRE(run("certutil -d sql:'" + chromium.string() + "' -A -t ',,' -n '" + nss_nickname(ca->der) + "' -i '" +
+                ca->certificate.string() + "'") == 0);
+    CHECK(ca_trust_state(ca->der) == TrustState::NotTrusted);
+    REQUIRE(trust_ca(ca->der, cancelled, error));
+    CHECK(ca_trust_state(ca->der) == TrustState::Trusted);
+    REQUIRE(untrust_ca(ca->der, cancelled, error));
 }
 #endif
