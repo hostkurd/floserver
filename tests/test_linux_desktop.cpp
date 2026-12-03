@@ -287,3 +287,70 @@ TEST_CASE("autostart: on and off through systemd's user manager") {
 }
 #endif
 #endif
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include "floserver/core/certificates.h"
+#include "floserver/core/trust_store.h"
+
+TEST_CASE("flo trust on Linux: the browsers' NSS stores, with NSS's certutil when it's here") {
+    CHECK(certutil_install_hint("ID=ubuntu\nID_LIKE=debian\n") == "sudo apt install libnss3-tools");
+    CHECK(certutil_install_hint("ID=fedora\n") == "sudo dnf install nss-tools");
+    CHECK(certutil_install_hint("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n") == "sudo dnf install nss-tools");
+    CHECK(certutil_install_hint("ID=arch\n") == "sudo pacman -S nss");
+    CHECK(certutil_install_hint("ID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n") ==
+          "sudo zypper install mozilla-nss-tools");
+
+    const test_util::TempDir tmp;
+    const fs::path home = tmp.path() / "home";
+    fs::create_directories(home);
+    CertStore store(tmp.path() / "data");
+    std::string error;
+    const auto ca = store.ensure_ca(error);
+    REQUIRE(ca);
+    CHECK(nss_nickname(ca->der).starts_with("FloServer local CA "));
+    CHECK(nss_nickname(ca->der).size() == std::string("FloServer local CA ").size() + 16);
+
+    // Chromium's: the new folder when there's no old one; the old one when it's there.
+    CHECK(nss_databases(home).front().dir == home / ".local" / "share" / "pki" / "nssdb");
+    fs::create_directories(home / ".pki" / "nssdb");
+    CHECK(nss_databases(home).front().dir == home / ".pki" / "nssdb");
+    fs::remove_all(home / ".pki");
+
+    const ScopedEnv h("HOME", home.string());
+    if (!first_on_path("certutil")) {
+        bool cancelled = false;
+        CHECK_FALSE(trust_ca(ca->der, cancelled, error));
+        CHECK(error.find("certutil isn't installed") != std::string::npos);
+        CHECK(ca_trust_state(ca->der) == TrustState::NotTrusted);
+        MESSAGE("certutil isn't here; the stores themselves aren't checked");
+        return;
+    }
+    // A Firefox profile with its store (made as Firefox does).
+    const fs::path profile = home / ".mozilla" / "firefox" / "abcd.default-release";
+    fs::create_directories(profile);
+    REQUIRE(std::system(("certutil -d sql:'" + profile.string() + "' -N --empty-password").c_str()) == 0);  // NOLINT
+    REQUIRE(nss_databases(home).size() == 2);
+
+    CHECK(ca_trust_state(ca->der) == TrustState::NotTrusted);
+    bool cancelled = false;
+    REQUIRE_MESSAGE(trust_ca(ca->der, cancelled, error), error);
+    CHECK(ca_trust_state(ca->der) == TrustState::Trusted);
+    const fs::path chromium = home / ".local" / "share" / "pki" / "nssdb";
+    CHECK(fs::is_regular_file(chromium / "cert9.db"));
+    CHECK((fs::status(chromium).permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
+    const auto listed = [&](const fs::path& db) {
+        return std::system(("certutil -d sql:'" + db.string() + "' -L -n '" + nss_nickname(ca->der) + "' >/dev/null 2>&1")  // NOLINT
+                               .c_str()) == 0;
+    };
+    CHECK(listed(chromium));
+    CHECK(listed(profile));
+    // Twice: no second copy, still fine.
+    REQUIRE(trust_ca(ca->der, cancelled, error));
+
+    REQUIRE_MESSAGE(untrust_ca(ca->der, cancelled, error), error);
+    CHECK_FALSE(listed(chromium));
+    CHECK_FALSE(listed(profile));
+    CHECK(ca_trust_state(ca->der) == TrustState::NotTrusted);
+    CHECK(untrust_ca(ca->der, cancelled, error));  // nothing left: fine
+}
+#endif

@@ -1,5 +1,8 @@
 #include "floserver/core/trust_store.h"
 
+#include "floserver/core/encoding.h"
+#include "floserver/core/sha256.h"
+
 #ifdef _WIN32
 #include <windows.h>
 
@@ -7,6 +10,16 @@
 
 #include <string_view>
 #include <vector>
+#elif !defined(__APPLE__)
+#include "floserver/core/paths.h"
+#include "floserver/core/process.h"
+#include "floserver/core/user_path.h"
+
+#include <cstdlib>  // mkdtemp
+
+#include <chrono>
+#include <optional>
+#include <string_view>
 #endif
 
 namespace floserver::core {
@@ -147,7 +160,7 @@ bool untrust_ca(std::span<const std::uint8_t> certificate_der, bool& cancelled, 
     return true;
 }
 
-#else
+#elif defined(__APPLE__)
 
 TrustState ca_trust_state(std::span<const std::uint8_t> /*certificate_der*/) { return TrustState::Unsupported; }
 
@@ -162,6 +175,339 @@ bool untrust_ca(std::span<const std::uint8_t> /*certificate_der*/, bool& cancell
     return true;
 }
 
+#else  // Linux and the other Unix systems (D36.7)
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+// The system stores FloServer knows: where its file goes and the command
+// that rebuilds the store from it.
+struct SystemStore {
+    fs::path file;
+    std::vector<std::string> rebuild;
+};
+
+std::optional<SystemStore> system_store() {
+    std::error_code ec;
+    if (fs::is_directory("/usr/local/share/ca-certificates", ec)) {  // Debian, Ubuntu
+        return SystemStore{"/usr/local/share/ca-certificates/floserver-local-ca.crt", {"update-ca-certificates"}};
+    }
+    if (fs::is_directory("/etc/pki/ca-trust/source/anchors", ec)) {  // Fedora, RHEL
+        return SystemStore{"/etc/pki/ca-trust/source/anchors/floserver-local-ca.pem", {"update-ca-trust", "extract"}};
+    }
+    if (fs::is_directory("/etc/ca-certificates/trust-source/anchors", ec)) {  // Arch
+        return SystemStore{"/etc/ca-certificates/trust-source/anchors/floserver-local-ca.crt",
+                           {"update-ca-trust", "extract"}};
+    }
+    return std::nullopt;
+}
+
+std::string pem_of(std::span<const std::uint8_t> der) {
+    const std::string b64 = to_base64(der);
+    std::string out = "-----BEGIN CERTIFICATE-----\n";
+    for (std::size_t i = 0; i < b64.size(); i += 64) {
+        out += b64.substr(i, 64) + "\n";
+    }
+    return out + "-----END CERTIFICATE-----\n";
+}
+
+std::optional<fs::path> home_dir() {
+    const auto home = get_env("HOME");
+    if (!home || home->empty()) {
+        return std::nullopt;
+    }
+    return path_from_utf8(*home);
+}
+
+// A folder only this user can read, for the certificate certutil and
+// pkexec read; removed with it.
+class PrivateTemp {
+public:
+    PrivateTemp() {
+        std::string templ = (fs::temp_directory_path() / "floserver-trust-XXXXXX").string();
+        if (mkdtemp(templ.data()) != nullptr) {
+            dir_ = templ;
+        }
+    }
+    ~PrivateTemp() {
+        std::error_code ec;
+        if (!dir_.empty()) {
+            fs::remove_all(dir_, ec);
+        }
+    }
+    PrivateTemp(const PrivateTemp&) = delete;
+    PrivateTemp& operator=(const PrivateTemp&) = delete;
+    PrivateTemp(PrivateTemp&&) = delete;
+    PrivateTemp& operator=(PrivateTemp&&) = delete;
+    [[nodiscard]] const fs::path& dir() const { return dir_; }
+
+private:
+    fs::path dir_;
+};
+
+std::optional<int> certutil(const std::vector<std::string>& args, std::string& error) {
+    const auto program = first_on_path("certutil");
+    if (!program) {
+        error = "certutil";
+        return std::nullopt;
+    }
+    return run_and_wait(*program, args, 30s, error);
+}
+
+std::string missing_certutil() {
+    return "NSS's certutil isn't installed, so browsers' certificates can't be changed. Install it with: " +
+           certutil_install_hint(read_small_file("/etc/os-release", std::size_t{64} * 1024).value_or("")) +
+           " (then run flo trust again)";
+}
+
+bool nss_has(const fs::path& db, const std::string& nick) {
+    std::string error;
+    const auto code = certutil({"-d", "sql:" + db.string(), "-L", "-n", nick}, error);
+    return code && *code == 0;
+}
+
+}  // namespace
+
+std::vector<NssDatabase> nss_databases(const fs::path& home) {
+    std::vector<NssDatabase> out;
+    std::error_code ec;
+    // Chromium (and Chrome, Edge, Brave...): its old folder while it's
+    // there, else the one it uses since M146.
+    if (fs::exists(home / ".pki" / "nssdb", ec)) {
+        out.push_back({home / ".pki" / "nssdb", true});
+    } else {
+        fs::path data = home / ".local" / "share";
+        if (const auto xdg = get_env("XDG_DATA_HOME"); xdg && !xdg->empty() && xdg->front() == '/') {
+            data = path_from_utf8(*xdg);
+        }
+        out.push_back({data / "pki" / "nssdb", true});
+    }
+    // Firefox: each profile with a cert9.db (packaged, snap, flatpak).
+    for (const fs::path& root : {home / ".mozilla" / "firefox", home / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+                                 home / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox"}) {
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e;
+            if (it->is_directory(e) && fs::is_regular_file(it->path() / "cert9.db", e)) {
+                out.push_back({it->path(), false});
+            }
+        }
+        ec.clear();
+    }
+    return out;
+}
+
+bool ca_in_system_store(std::span<const std::uint8_t> der) {
+    const auto store = system_store();
+    return store && read_small_file(store->file, std::size_t{64} * 1024) == pem_of(der);
+}
+
+TrustState ca_trust_state(std::span<const std::uint8_t> der) {
+    // Trusted when Chromium's store has it (browsers are what HTTPS is for),
+    // or the system's does.
+    if (ca_in_system_store(der)) {
+        return TrustState::Trusted;
+    }
+    const auto home = home_dir();
+    if (!home || !first_on_path("certutil")) {
+        return TrustState::NotTrusted;
+    }
+    const std::string nick = nss_nickname(der);
+    for (const NssDatabase& db : nss_databases(*home)) {
+        std::error_code ec;
+        if (db.chromium && fs::exists(db.dir, ec) && nss_has(db.dir, nick)) {
+            return TrustState::Trusted;
+        }
+    }
+    return TrustState::NotTrusted;
+}
+
+bool trust_ca(std::span<const std::uint8_t> der, bool& cancelled, std::string& error) {
+    cancelled = false;
+    const auto home = home_dir();
+    if (!home) {
+        error = "HOME isn't set";
+        return false;
+    }
+    if (!first_on_path("certutil")) {
+        error = missing_certutil();
+        return false;
+    }
+    const PrivateTemp temp;
+    if (temp.dir().empty()) {
+        error = "can't make a private temporary folder";
+        return false;
+    }
+    const fs::path pem = temp.dir() / "ca.pem";
+    if (!write_private_file_atomically(pem, pem_of(der), error)) {
+        return false;
+    }
+    const std::string nick = nss_nickname(der);
+    for (const NssDatabase& db : nss_databases(*home)) {
+        std::error_code ec;
+        if (db.chromium && !fs::exists(db.dir / "cert9.db", ec)) {
+            // Chromium's store isn't made yet: made as Chromium would, owner-only.
+            fs::create_directories(db.dir, ec);
+            fs::permissions(db.dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+            const auto made = certutil({"-d", "sql:" + db.dir.string(), "-N", "--empty-password"}, error);
+            if (!made || *made != 0) {
+                error = "can't make the browser certificate store " + db.dir.string();
+                return false;
+            }
+        }
+        if (nss_has(db.dir, nick)) {
+            continue;
+        }
+        // C,,: trusted to issue server certificates (its own name
+        // constraints keep that to localhost names).
+        const auto added = certutil({"-d", "sql:" + db.dir.string(), "-A", "-t", "C,,", "-n", nick, "-i", pem.string()}, error);
+        if (!added || *added != 0) {
+            error = "certutil couldn't add it to " + db.dir.string() + (db.chromium ? "" : " (is Firefox running?)");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::string& error) {
+    cancelled = false;
+    const auto store = system_store();
+    if (!store) {
+        error = "FloServer doesn't know this system's certificate store";
+        return false;
+    }
+    if (ca_in_system_store(der)) {
+        return true;
+    }
+    const auto pkexec = first_on_path("pkexec");
+    const auto install = first_on_path("install");
+    const auto rebuild = first_on_path(store->rebuild.front());
+    if (!pkexec || !install || !rebuild) {
+        error = std::string(!pkexec ? "pkexec" : !install ? "install" : store->rebuild.front().c_str()) + " isn't on the PATH";
+        return false;
+    }
+    const PrivateTemp temp;
+    const fs::path pem = temp.dir() / "ca.pem";
+    if (temp.dir().empty() || !write_private_file_atomically(pem, pem_of(der), error)) {
+        error = error.empty() ? "can't make a private temporary folder" : error;
+        return false;
+    }
+    // The temporary folder is this user's alone (0700): nobody can swap the
+    // file before root copies it. root reads it anyway.
+    // One prompt: a shell that copies it in and rebuilds the store; every
+    // path in it is one FloServer chose (no spaces or quotes).
+    std::string script = "'" + install->string() + "' -m 0644 '" + pem.string() + "' '" + store->file.string() + "' && '" +
+                         rebuild->string() + "'";
+    for (std::size_t i = 1; i < store->rebuild.size(); ++i) {
+        script += " " + store->rebuild[i];
+    }
+    for (const std::string& part : {pem.string(), install->string(), rebuild->string()}) {
+        if (part.find('\'') != std::string::npos) {
+            error = "an unexpected character in " + part;
+            return false;
+        }
+    }
+    const auto code = run_and_wait(*pkexec, {"/bin/sh", "-c", script}, 300s, error);
+    if (!code) {
+        return false;
+    }
+    if (*code == 126 || *code == 127) {  // pkexec: dismissed, or not authorised
+        cancelled = *code == 126;
+        error = cancelled ? "you said no to the password prompt" : "the system didn't allow it";
+        return false;
+    }
+    if (*code != 0) {
+        error = "adding it to the system's store failed (exit " + std::to_string(*code) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool untrust_ca(std::span<const std::uint8_t> der, bool& cancelled, std::string& error) {
+    cancelled = false;
+    if (const auto home = home_dir(); home && first_on_path("certutil")) {
+        const std::string nick = nss_nickname(der);
+        for (const NssDatabase& db : nss_databases(*home)) {
+            std::error_code ec;
+            if (!fs::exists(db.dir, ec)) {
+                continue;
+            }
+            // Every copy under that name (certutil deletes one at a time).
+            for (int i = 0; i < 8 && nss_has(db.dir, nick); ++i) {
+                std::string ignored;
+                (void)certutil({"-d", "sql:" + db.dir.string(), "-D", "-n", nick}, ignored);
+            }
+            if (nss_has(db.dir, nick)) {
+                error = "certutil couldn't remove it from " + db.dir.string() + (db.chromium ? "" : " (is Firefox running?)");
+                return false;
+            }
+        }
+    }
+    const auto store = system_store();
+    std::error_code ec;
+    if (store && fs::exists(store->file, ec)) {
+        const auto pkexec = first_on_path("pkexec");
+        const auto rebuild = first_on_path(store->rebuild.front());
+        if (!pkexec || !rebuild) {
+            error = "remove " + store->file.string() + " as root, then run " + store->rebuild.front();
+            return false;
+        }
+        std::string script = "rm -f '" + store->file.string() + "' && '" + rebuild->string() + "'";
+        for (std::size_t i = 1; i < store->rebuild.size(); ++i) {
+            script += " " + store->rebuild[i];
+        }
+        const auto code = run_and_wait(*pkexec, {"/bin/sh", "-c", script}, 300s, error);
+        if (!code || *code != 0) {
+            cancelled = code && *code == 126;
+            error = cancelled ? "you said no to the password prompt" : "removing it from the system's store failed";
+            return false;
+        }
+    }
+    return true;
+}
+
 #endif
+
+#if defined(_WIN32) || defined(__APPLE__)
+bool trust_ca_system(std::span<const std::uint8_t> /*certificate_der*/, bool& cancelled, std::string& error) {
+    cancelled = false;
+    error = "the system's store is only for Linux";
+    return false;
+}
+bool ca_in_system_store(std::span<const std::uint8_t> /*certificate_der*/) { return false; }
+std::vector<NssDatabase> nss_databases(const std::filesystem::path& /*home*/) { return {}; }
+#endif
+
+std::string nss_nickname(std::span<const std::uint8_t> der) {
+    const auto digest = sha256(std::string_view(reinterpret_cast<const char*>(der.data()), der.size()));
+    return "FloServer local CA " + to_hex(digest).substr(0, 16);
+}
+
+std::string certutil_install_hint(const std::string& os_release) {
+    std::string ids;
+    std::size_t start = 0;
+    while (start < os_release.size()) {
+        const auto end = os_release.find('\n', start);
+        const std::string line = os_release.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (line.starts_with("ID=") || line.starts_with("ID_LIKE=")) {
+            ids += " " + line.substr(line.find('=') + 1) + " ";
+        }
+        start = end == std::string::npos ? os_release.size() : end + 1;
+    }
+    const auto is = [&ids](const char* id) {
+        return ids.find(std::string(" ") + id) != std::string::npos || ids.find(std::string("\"") + id) != std::string::npos;
+    };
+    if (is("fedora") || is("rhel") || is("centos")) {
+        return "sudo dnf install nss-tools";
+    }
+    if (is("arch")) {
+        return "sudo pacman -S nss";
+    }
+    if (is("suse") || is("opensuse")) {
+        return "sudo zypper install mozilla-nss-tools";
+    }
+    return "sudo apt install libnss3-tools";
+}
 
 }  // namespace floserver::core
