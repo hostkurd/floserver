@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <fstream>
 #include <vector>
 
 #ifdef _WIN32
@@ -127,6 +128,177 @@ std::wstring path_without(const std::wstring& path, const std::wstring& dir) {
     return joined(parts);
 }
 
+namespace {
+
+constexpr std::string_view kBegin = "# >>> FloServer: its php, node, composer... first on PATH (flo shims remove takes this out)";
+constexpr std::string_view kEnd = "# <<< FloServer <<<";
+
+// `text` in single quotes for sh and fish: ' becomes '\'' (sh) or \' (fish).
+std::string single_quoted(std::string_view text, bool fish) {
+    std::string out = "'";
+    for (const char c : text) {
+        if (c == '\'') {
+            out += fish ? "\\'" : "'\\''";
+        } else if (fish && c == '\\') {
+            out += "\\\\";
+        } else {
+            out += c;
+        }
+    }
+    return out + "'";
+}
+
+// Rewritten whole (atomically), with the permissions it had.
+bool write_file_keeping_mode(const fs::path& file, const std::string& text, std::string& error) {
+    std::error_code ec;
+    const auto perms = fs::status(file, ec).permissions();
+    const bool had = !ec;
+    if (!write_file_atomically(file, text, error)) {
+        return false;
+    }
+    if (had) {
+        fs::permissions(file, perms, fs::perm_options::replace, ec);
+    }
+    return true;
+}
+
+std::string file_text(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// `text` without FloServer's block (and the blank line before it).
+std::string without_block(const std::string& text, bool& had) {
+    had = false;
+    std::string out = text;
+    for (;;) {
+        const auto begin = out.find(kBegin);
+        if (begin == std::string::npos) {
+            return out;
+        }
+        const auto end = out.find(kEnd, begin);
+        if (end == std::string::npos) {
+            return out;  // half a block: left as it is
+        }
+        auto from = begin;
+        if (from >= 2 && out.compare(from - 2, 2, "\n\n") == 0) {
+            --from;
+        }
+        auto to = end + kEnd.size();
+        if (to < out.size() && out[to] == '\n') {
+            ++to;
+        }
+        out.erase(from, to - from);
+        had = true;
+    }
+}
+
+}  // namespace
+
+std::vector<ShellFile> shell_files(const fs::path& home, bool mac) {
+    std::error_code ec;
+    std::vector<ShellFile> out;
+    // Login shells: ~/.profile, or bash's ~/.bash_profile when there is one
+    // (bash then doesn't read ~/.profile). Interactive bash: ~/.bashrc.
+    out.push_back({home / ".profile"});
+    if (fs::exists(home / ".bash_profile", ec)) {
+        out.push_back({home / ".bash_profile"});
+    }
+    if (!mac || fs::exists(home / ".bashrc", ec)) {
+        out.push_back({home / ".bashrc"});
+    }
+    // zsh: macOS's default shell; elsewhere when it's used.
+    const std::string shell = get_env("SHELL").value_or("");
+    if (mac || fs::exists(home / ".zshrc", ec) || shell.ends_with("/zsh")) {
+        out.push_back({home / ".zshrc"});
+    }
+    if (fs::is_directory(home / ".config" / "fish", ec) || shell.ends_with("/fish")) {
+        out.push_back({home / ".config" / "fish" / "conf.d" / "floserver.fish", true});
+    }
+    return out;
+}
+
+std::string shell_block(const fs::path& dir, bool fish) {
+    const std::string d = path_to_utf8(dir);
+    std::string b(kBegin);
+    b += "\n";
+    if (fish) {
+        b += "if not contains -- " + single_quoted(d, true) + " $PATH\n    set -gx PATH " + single_quoted(d, true) +
+             " $PATH\nend\n";
+    } else {
+        b += "case \":$PATH:\" in *:" + single_quoted(d, false) + ":*) ;; *) export PATH=" + single_quoted(d, false) +
+             "\":$PATH\" ;; esac\n";
+    }
+    b += kEnd;
+    b += "\n";
+    return b;
+}
+
+PathChange add_to_shell_files(const fs::path& home, const fs::path& dir, bool mac, std::string& error) {
+    bool changed = false;
+    for (const ShellFile& f : shell_files(home, mac)) {
+        const std::string block = shell_block(dir, f.fish);
+        const std::string text = file_text(f.file);
+        if (text.find(block) != std::string::npos) {
+            continue;
+        }
+        bool had = false;
+        std::string kept = without_block(text, had);
+        if (had) {
+            // An older folder's block: replaced (the file rewritten in place,
+            // through a link to it, keeping its permissions).
+            const fs::path target = fs::weakly_canonical(f.file);
+            if (!kept.empty()) {
+                kept += kept.back() == '\n' ? "\n" : "\n\n";
+            }
+            kept += block;
+            if (!write_file_keeping_mode(target, kept, error)) {
+                return PathChange::Failed;
+            }
+        } else {
+            // Appended: a dotfile that's a link stays a link.
+            std::error_code ec;
+            fs::create_directories(f.file.parent_path(), ec);
+            std::ofstream out(f.file, std::ios::binary | std::ios::app);
+            out << (text.empty() || text.back() == '\n' ? "" : "\n") << (text.empty() ? "" : "\n") << block;
+            out.close();
+            if (!out) {
+                error = "can't write " + path_to_utf8(f.file);
+                return PathChange::Failed;
+            }
+        }
+        changed = true;
+    }
+    return changed ? PathChange::Done : PathChange::AlreadyDone;
+}
+
+PathChange remove_from_shell_files(const fs::path& home, std::string& error) {
+    bool changed = false;
+    // Every file it may have been written to, whatever the shell is now.
+    const std::vector<fs::path> files = {home / ".profile", home / ".bash_profile", home / ".bashrc", home / ".zshrc",
+                                   home / ".config" / "fish" / "conf.d" / "floserver.fish"};
+    for (const fs::path& file : files) {
+        std::error_code ec;
+        if (!fs::exists(file, ec)) {
+            continue;
+        }
+        bool had = false;
+        const std::string kept = without_block(file_text(file), had);
+        if (!had) {
+            continue;
+        }
+        if (file.filename() == "floserver.fish" && kept.find_first_not_of(" \n\t") == std::string::npos) {
+            fs::remove(file, ec);  // FloServer's own file
+        } else if (!write_file_keeping_mode(fs::weakly_canonical(file), kept, error)) {
+            return PathChange::Failed;
+        }
+        changed = true;
+    }
+    return changed ? PathChange::Done : PathChange::AlreadyDone;
+}
+
+bool in_shell_files(const fs::path& home) { return file_text(home / ".profile").find(kBegin) != std::string::npos; }
+
 PathChange add_to_user_path(const fs::path& dir, std::string& error) {
 #ifdef _WIN32
     std::wstring value;
@@ -140,9 +312,16 @@ PathChange add_to_user_path(const fs::path& dir, std::string& error) {
     }
     return write_user_path(path_with(value, dir.wstring()), type, error) ? PathChange::Done : PathChange::Failed;
 #else
-    (void)dir;
-    (void)error;
-    return PathChange::Unsupported;
+    const auto home = get_env("HOME");
+    if (!home || home->empty()) {
+        error = "HOME isn't set";
+        return PathChange::Failed;
+    }
+#ifdef __APPLE__
+    return add_to_shell_files(path_from_utf8(*home), dir, true, error);
+#else
+    return add_to_shell_files(path_from_utf8(*home), dir, false, error);
+#endif
 #endif
 }
 
@@ -160,8 +339,12 @@ PathChange remove_from_user_path(const fs::path& dir, std::string& error) {
     return write_user_path(path_without(value, dir.wstring()), type, error) ? PathChange::Done : PathChange::Failed;
 #else
     (void)dir;
-    (void)error;
-    return PathChange::Unsupported;
+    const auto home = get_env("HOME");
+    if (!home || home->empty()) {
+        error = "HOME isn't set";
+        return PathChange::Failed;
+    }
+    return remove_from_shell_files(path_from_utf8(*home), error);
 #endif
 }
 
@@ -233,6 +416,9 @@ bool on_user_path(const fs::path& dir) {
     DWORD type = REG_EXPAND_SZ;
     return read_user_path(value, type) && path_has(value, dir.wstring());
 #else
+    if (const auto home = get_env("HOME"); home && !home->empty() && in_shell_files(path_from_utf8(*home))) {
+        return true;  // new terminals have it
+    }
     const std::string path = get_env("PATH").value_or("");
     std::string want = path_to_utf8(dir);
     while (want.size() > 1 && want.back() == '/') {

@@ -16,6 +16,7 @@ add_executable(floserver_tests
     test_garnet.cpp
     test_redis_service.cpp
     test_valkey.cpp
+    test_linux_desktop.cpp
     test_mariadb.cpp
     test_mariadb_settings.cpp
     test_mcp_server.cpp
