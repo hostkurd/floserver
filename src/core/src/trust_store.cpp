@@ -186,20 +186,40 @@ using namespace std::chrono_literals;
 // that rebuilds the store from it.
 struct SystemStore {
     fs::path file;
-    std::vector<std::string> rebuild;
+    std::vector<std::string> rebuild;  // the program's absolute path first
 };
+
+// The programs run as root are taken from their system folders, never from
+// the user's PATH (a folder earlier on it would run as root).
+std::optional<fs::path> system_program(std::initializer_list<const char*> candidates) {
+    for (const char* c : candidates) {
+        std::error_code ec;
+        if (fs::is_regular_file(c, ec)) {
+            return fs::path(c);
+        }
+    }
+    return std::nullopt;
+}
 
 std::optional<SystemStore> system_store() {
     std::error_code ec;
     if (fs::is_directory("/usr/local/share/ca-certificates", ec)) {  // Debian, Ubuntu
-        return SystemStore{"/usr/local/share/ca-certificates/floserver-local-ca.crt", {"update-ca-certificates"}};
+        if (const auto p = system_program({"/usr/sbin/update-ca-certificates", "/usr/bin/update-ca-certificates"})) {
+            return SystemStore{"/usr/local/share/ca-certificates/floserver-local-ca.crt", {p->string()}};
+        }
+        return std::nullopt;
     }
     if (fs::is_directory("/etc/pki/ca-trust/source/anchors", ec)) {  // Fedora, RHEL
-        return SystemStore{"/etc/pki/ca-trust/source/anchors/floserver-local-ca.pem", {"update-ca-trust", "extract"}};
+        if (const auto p = system_program({"/usr/bin/update-ca-trust", "/usr/sbin/update-ca-trust"})) {
+            return SystemStore{"/etc/pki/ca-trust/source/anchors/floserver-local-ca.pem", {p->string(), "extract"}};
+        }
+        return std::nullopt;
     }
     if (fs::is_directory("/etc/ca-certificates/trust-source/anchors", ec)) {  // Arch
-        return SystemStore{"/etc/ca-certificates/trust-source/anchors/floserver-local-ca.crt",
-                           {"update-ca-trust", "extract"}};
+        if (const auto p = system_program({"/usr/bin/update-ca-trust", "/usr/sbin/update-ca-trust"})) {
+            return SystemStore{"/etc/ca-certificates/trust-source/anchors/floserver-local-ca.crt", {p->string(), "extract"}};
+        }
+        return std::nullopt;
     }
     return std::nullopt;
 }
@@ -380,11 +400,11 @@ bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::st
     if (ca_in_system_store(der)) {
         return true;
     }
-    const auto pkexec = first_on_path("pkexec");
-    const auto install = first_on_path("install");
-    const auto rebuild = first_on_path(store->rebuild.front());
-    if (!pkexec || !install || !rebuild) {
-        error = std::string(!pkexec ? "pkexec" : !install ? "install" : store->rebuild.front().c_str()) + " isn't on the PATH";
+    const auto pkexec = system_program({"/usr/bin/pkexec"});
+    const auto install = system_program({"/usr/bin/install", "/bin/install"});
+    const fs::path rebuild = store->rebuild.front();
+    if (!pkexec || !install) {
+        error = std::string(!pkexec ? "pkexec (polkit)" : "install") + " isn't installed in its system folder";
         return false;
     }
     const PrivateTemp temp;
@@ -398,11 +418,11 @@ bool trust_ca_system(std::span<const std::uint8_t> der, bool& cancelled, std::st
     // One prompt: a shell that copies it in and rebuilds the store; every
     // path in it is one FloServer chose (no spaces or quotes).
     std::string script = "'" + install->string() + "' -m 0644 '" + pem.string() + "' '" + store->file.string() + "' && '" +
-                         rebuild->string() + "'";
+                         rebuild.string() + "'";
     for (std::size_t i = 1; i < store->rebuild.size(); ++i) {
         script += " " + store->rebuild[i];
     }
-    for (const std::string& part : {pem.string(), install->string(), rebuild->string()}) {
+    for (const std::string& part : {pem.string(), install->string(), rebuild.string()}) {
         if (part.find('\'') != std::string::npos) {
             error = "an unexpected character in " + part;
             return false;
@@ -447,13 +467,12 @@ bool untrust_ca(std::span<const std::uint8_t> der, bool& cancelled, std::string&
     const auto store = system_store();
     std::error_code ec;
     if (store && fs::exists(store->file, ec)) {
-        const auto pkexec = first_on_path("pkexec");
-        const auto rebuild = first_on_path(store->rebuild.front());
-        if (!pkexec || !rebuild) {
+        const auto pkexec = system_program({"/usr/bin/pkexec"});
+        if (!pkexec) {
             error = "remove " + store->file.string() + " as root, then run " + store->rebuild.front();
             return false;
         }
-        std::string script = "rm -f '" + store->file.string() + "' && '" + rebuild->string() + "'";
+        std::string script = "/bin/rm -f '" + store->file.string() + "' && '" + store->rebuild.front() + "'";
         for (std::size_t i = 1; i < store->rebuild.size(); ++i) {
             script += " " + store->rebuild[i];
         }
