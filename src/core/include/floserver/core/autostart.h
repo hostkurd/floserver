@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace floserver::core {
 
@@ -22,7 +24,10 @@ enum class AutostartChange : std::uint8_t { Done, AlreadyDone, Unsupported, Fail
 [[nodiscard]] std::filesystem::path config_home();
 
 // The files' text, for `daemon` (floserverd's absolute path). Exposed for tests.
-[[nodiscard]] std::string systemd_unit_text(const std::filesystem::path& daemon);
+// `env`: set for the service (the user's PATH, FLOSERVER_DATA_DIR...), since
+// systemd's user manager has its own environment.
+[[nodiscard]] std::string systemd_unit_text(const std::filesystem::path& daemon,
+                                            const std::vector<std::pair<std::string, std::string>>& env = {});
 [[nodiscard]] std::string desktop_entry_text(const std::filesystem::path& daemon);
 
 [[nodiscard]] AutostartChange enable_autostart(const std::filesystem::path& daemon, std::string& error);

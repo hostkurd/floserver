@@ -5,6 +5,8 @@
 #include "floserver/core/user_path.h"
 
 #include <chrono>
+#include <utility>
+#include <vector>
 
 namespace floserver::core {
 
@@ -35,8 +37,14 @@ std::string unit_quoted(const std::string& text) {
 std::string desktop_quoted(const std::string& text) {
     std::string out = "\"";
     for (const char c : text) {
-        if (c == '"' || c == '`' || c == '$' || c == '\\') {
-            out += "\\\\";  // escaped once for the quoting, once for the file's string rules
+        // Escaped once for the quoting and again for the file's string rules:
+        // \ becomes \\\\, the others \\ and themselves.
+        if (c == '\\') {
+            out += R"(\\\\)";
+            continue;
+        }
+        if (c == '"' || c == '`' || c == '$') {
+            out += "\\\\";
         }
         out += c;
         if (c == '%') {
@@ -82,13 +90,23 @@ fs::path config_home() {
     return {};
 }
 
-std::string systemd_unit_text(const fs::path& daemon) {
+std::string systemd_unit_text(const fs::path& daemon, const std::vector<std::pair<std::string, std::string>>& env) {
     std::string t;
     t += "# Written by FloServer (flo autostart on); flo autostart off removes it.\n";
     t += "[Unit]\n";
     t += "Description=FloServer, the local web server for development\n";
+    // A copy that fails at every start stops trying after 3 in 2 minutes.
+    t += "StartLimitIntervalSec=120\n";
+    t += "StartLimitBurst=3\n";
     t += "\n[Service]\n";
     t += "Type=simple\n";
+    // The user's own settings, as flo sees them (the user manager has its own).
+    for (const auto& [name, value] : env) {
+        std::string pair = name;
+        pair += '=';
+        pair += value;
+        t += "Environment=" + unit_quoted(pair) + "\n";
+    }
     t += "ExecStart=" + unit_quoted(path_to_utf8(daemon)) + " --spawned\n";
     // A crash brings it back; "flo service stop" (exit 0) leaves it stopped.
     t += "Restart=on-failure\n";
@@ -122,9 +140,22 @@ AutostartChange enable_autostart(const fs::path& daemon, std::string& error) {
         error = "HOME isn't set";
         return AutostartChange::Failed;
     }
+    // systemd refuses an ExecStart program with these in its path.
+    const std::string where = path_to_utf8(daemon);
+    if (where.find_first_of("\"'\\\n") != std::string::npos) {
+        error = "FloServer's folder has a quote or a backslash in its path, which systemd can't start: " + where;
+        return AutostartChange::Failed;
+    }
     std::string why;
     if (has_systemd_user(why)) {
-        const std::string text = systemd_unit_text(daemon);
+        std::vector<std::pair<std::string, std::string>> env;
+        for (const char* name : {"PATH", "FLOSERVER_DATA_DIR", "FLOSERVER_INSTANCE"}) {
+            if (const auto value = get_env(name); value && !value->empty() &&
+                value->find_first_of("\n\r") == std::string::npos) {
+                env.emplace_back(name, *value);
+            }
+        }
+        const std::string text = systemd_unit_text(daemon, env);
         const bool same = read_small_file(unit_file(), std::size_t{64} * 1024) == text;
         std::error_code ec;
         fs::create_directories(unit_file().parent_path(), ec);
@@ -170,15 +201,18 @@ AutostartChange disable_autostart(std::string& error) {
     std::error_code ec;
     if (fs::exists(unit_file(), ec)) {
         std::string why;
-        if (has_systemd_user(why)) {
+        const bool systemd = has_systemd_user(why);
+        if (systemd) {
             (void)systemctl({"disable", kUnit}, why);  // it may be disabled already
         }
+        // Without a user manager to ask: its link in default.target.wants too.
+        fs::remove(config_home() / "systemd" / "user" / "default.target.wants" / kUnit, ec);
         fs::remove(unit_file(), ec);
         if (ec) {
             error = "can't remove " + path_to_utf8(unit_file()) + ": " + ec.message();
             return AutostartChange::Failed;
         }
-        if (has_systemd_user(why)) {
+        if (systemd) {
             (void)systemctl({"daemon-reload"}, why);
         }
         changed = true;
@@ -200,7 +234,15 @@ bool autostart_enabled() {
     return false;
 #else
     std::error_code ec;
-    return !config_home().empty() && (fs::exists(unit_file(), ec) || fs::exists(desktop_file(), ec));
+    if (config_home().empty()) {
+        return false;
+    }
+    if (fs::exists(unit_file(), ec)) {
+        std::string why;
+        const auto enabled = systemctl({"is-enabled", kUnit}, why);
+        return enabled && *enabled == 0;
+    }
+    return fs::exists(desktop_file(), ec);
 #endif
 }
 

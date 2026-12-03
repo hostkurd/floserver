@@ -12,6 +12,10 @@
 #include <cstdlib>
 #include <optional>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 using namespace floserver::core;
 namespace fs = std::filesystem;
 
@@ -85,7 +89,7 @@ TEST_CASE("shell start files: the shims folder first on PATH, added once and tak
     CHECK(count(bashrc, "# >>> FloServer") == 1);
     CHECK(test_util::read_file(home / ".profile").find(shell_block(dir, false)) != std::string::npos);
     CHECK(test_util::read_file(home / ".zshrc").find(shell_block(dir, false)) != std::string::npos);
-    CHECK(in_shell_files(home));
+    CHECK(in_shell_files(home, dir));
     // Twice: nothing more.
     CHECK(add_to_shell_files(home, dir, false, error) == PathChange::AlreadyDone);
     CHECK(count(test_util::read_file(home / ".bashrc"), "# >>> FloServer") == 1);
@@ -104,17 +108,89 @@ TEST_CASE("shell start files: the shims folder first on PATH, added once and tak
     const std::string moved = test_util::read_file(home / ".bashrc");
     CHECK(count(moved, "# >>> FloServer") == 1);
     CHECK(moved.find(shell_block(other, false)) != std::string::npos);
+#ifndef _WIN32
     CHECK(moved.find("Fl o'\\''S/bin'") != std::string::npos);
     CHECK((fs::status(home / ".bashrc").permissions() & fs::perms::all) == (fs::perms::owner_read | fs::perms::owner_write));
+#endif
 
     // Removed: exactly what was added, the user's lines kept.
     CHECK(remove_from_shell_files(home, error) == PathChange::Done);
     CHECK(test_util::read_file(home / ".bashrc") == "# mine\nalias ll='ls -l'\n");
     CHECK(test_util::read_file(home / ".zshrc") == "export EDITOR=vim\n");
     CHECK(test_util::read_file(home / ".profile").empty());
-    CHECK_FALSE(in_shell_files(home));
+    CHECK_FALSE(in_shell_files(home, other));
     CHECK(remove_from_shell_files(home, error) == PathChange::AlreadyDone);
 }
+
+TEST_CASE("shell start files: a half-deleted block and the user's lines after it are never taken out") {
+    const test_util::TempDir tmp;
+    const fs::path& home = tmp.path();
+    const fs::path dir = home / "bin";
+    std::string error;
+    REQUIRE(add_to_shell_files(home, dir, false, error) == PathChange::Done);
+    // The user deletes the block's last two lines and adds their own.
+    std::string bashrc = test_util::read_file(home / ".bashrc");
+    bashrc = bashrc.substr(0, bashrc.find('\n') + 1) + "export IMPORTANT=1\nalias x=y\n";
+    test_util::write_file(home / ".bashrc", bashrc);
+    REQUIRE(add_to_shell_files(home, dir, false, error) == PathChange::Done);
+    REQUIRE(remove_from_shell_files(home, error) == PathChange::Done);
+    const std::string left = test_util::read_file(home / ".bashrc");
+    CHECK(left.find("export IMPORTANT=1\nalias x=y\n") != std::string::npos);
+    CHECK(left.find("case ") == std::string::npos);  // the whole block it added is gone
+}
+
+TEST_CASE("shell start files: login bash's file") {
+    const test_util::TempDir tmp;
+    const fs::path& home = tmp.path();
+    const auto has = [&](const char* name) {
+        for (const ShellFile& f : shell_files(home, false)) {
+            if (f.file == home / name) {
+                return true;
+            }
+        }
+        return false;
+    };
+    CHECK(has(".profile"));
+    CHECK_FALSE(has(".bash_login"));
+    test_util::write_file(home / ".bash_login", "");
+    CHECK(has(".bash_login"));
+    test_util::write_file(home / ".bash_profile", "");
+    CHECK(has(".bash_profile"));
+    CHECK_FALSE(has(".bash_login"));  // bash reads only the first
+}
+
+#ifndef _WIN32
+TEST_CASE("shell start files: first on PATH even after another tool puts its folder in front") {
+    const test_util::TempDir tmp;
+    const fs::path& home = tmp.path();
+    const fs::path dir = home / "bin";
+    std::string error;
+    REQUIRE(add_to_shell_files(home, dir, false, error) == PathChange::Done);
+    const std::string profile = (home / ".profile").string();
+    const std::string bashrc = (home / ".bashrc").string();
+    // ~/.profile at login, then nvm's line, then ~/.bashrc in the terminal.
+    const std::string out =
+        sh_output("PATH=/usr/bin; . '" + profile + "'; PATH=/opt/nvm/bin:\\$PATH; . '" + bashrc + "'; echo \\$PATH");
+    CHECK(out.rfind(dir.string() + ":/opt/nvm/bin:", 0) == 0);
+}
+
+TEST_CASE("shell start files: a file that can't be written is left, the others done") {
+    if (geteuid() == 0) {
+        MESSAGE("running as root: permissions don't stop writes; skipped");
+        return;
+    }
+    const test_util::TempDir tmp;
+    const fs::path& home = tmp.path();
+    test_util::write_file(home / ".bashrc", "# read-only\n");
+    fs::permissions(home / ".bashrc", fs::perms::owner_read, fs::perm_options::replace);
+    std::string error;
+    CHECK(add_to_shell_files(home, home / "bin", false, error) == PathChange::Done);
+    CHECK(error.find(".bashrc was left as it is") != std::string::npos);
+    CHECK(test_util::read_file(home / ".profile").find("# >>> FloServer") != std::string::npos);
+    CHECK(test_util::read_file(home / ".bashrc") == "# read-only\n");
+    fs::permissions(home / ".bashrc", fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+}
+#endif
 
 TEST_CASE("shell start files: fish gets its own file, and macOS zsh") {
     const test_util::TempDir tmp;
@@ -148,6 +224,14 @@ TEST_CASE("autostart: the systemd unit and the desktop entry") {
           std::string::npos);
     const std::string desktop = desktop_entry_text("/home/u/a b$/floserverd");
     CHECK(desktop.find("Exec=\"/home/u/a b\\\\$/floserverd\" --spawned\n") != std::string::npos);
+    // A backslash: \\ for the quoting, each doubled again for the file's strings.
+    CHECK(desktop_entry_text("/tmp/a\\b/floserverd").find("Exec=\"/tmp/a\\\\\\\\b/floserverd\"") != std::string::npos);
+    // The user's settings for the service, and no endless restarts.
+    const std::string with_env =
+        systemd_unit_text("/x/floserverd", {{"FLOSERVER_DATA_DIR", "/d 100%"}, {"PATH", "/a:/b"}});
+    CHECK(with_env.find("Environment=\"FLOSERVER_DATA_DIR=/d 100%%\"\n") != std::string::npos);
+    CHECK(with_env.find("Environment=\"PATH=/a:/b\"\n") != std::string::npos);
+    CHECK(with_env.find("StartLimitBurst=3\n") != std::string::npos);
     CHECK(desktop.find("NoDisplay=true\n") != std::string::npos);
 }
 
@@ -172,4 +256,31 @@ TEST_CASE("autostart: on and off with no systemd user manager writes and removes
     CHECK(disable_autostart(error) == AutostartChange::AlreadyDone);
 #endif
 }
+
+#ifndef __APPLE__
+TEST_CASE("autostart: on and off through systemd's user manager") {
+    const test_util::TempDir tmp;
+    const fs::path bin = tmp.path() / "bin";
+    const fs::path calls = tmp.path() / "calls";
+    // A systemctl that notes each call; "is-enabled" says yes once enabled.
+    test_util::write_file(bin / "systemctl", "#!/bin/sh\nPATH=/usr/bin:/bin\necho \"$*\" >> '" + calls.string() +
+                                                 "'\ncase \"$2\" in is-enabled) grep -q '^--user enable' '" +
+                                                 calls.string() + "' && exit 0; exit 1 ;; esac\nexit 0\n");
+    fs::permissions(bin / "systemctl", fs::perms::owner_all);
+    const ScopedEnv config("XDG_CONFIG_HOME", (tmp.path() / "config").string());
+    const ScopedEnv path("PATH", bin.string());
+    std::string error;
+    REQUIRE(enable_autostart("/x/floserverd", error) == AutostartChange::Done);
+    const std::string unit = test_util::read_file(tmp.path() / "config" / "systemd" / "user" / "floserver.service");
+    CHECK(unit.find("ExecStart=\"/x/floserverd\" --spawned") != std::string::npos);
+    CHECK(unit.find("Environment=\"PATH=" + bin.string() + "\"") != std::string::npos);
+    CHECK(test_util::read_file(calls).find("--user daemon-reload\n--user enable floserver.service\n") != std::string::npos);
+    CHECK(autostart_enabled());
+    CHECK(enable_autostart("/x/floserverd", error) == AutostartChange::AlreadyDone);
+    CHECK(enable_autostart("/x/a\"b/floserverd", error) == AutostartChange::Failed);  // systemd can't start it
+    CHECK(disable_autostart(error) == AutostartChange::Done);
+    CHECK(test_util::read_file(calls).find("--user disable floserver.service") != std::string::npos);
+    CHECK_FALSE(fs::exists(tmp.path() / "config" / "systemd" / "user" / "floserver.service"));
+}
+#endif
 #endif

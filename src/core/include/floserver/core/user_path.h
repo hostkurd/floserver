@@ -25,6 +25,9 @@ enum class PathChange : std::uint8_t { Done, AlreadyDone, Unsupported, Failed };
 // process's PATH or in the shell start files (elsewhere).
 [[nodiscard]] bool on_user_path(const std::filesystem::path& dir);
 
+// Whether `dir` is on this process's PATH (not the saved one).
+[[nodiscard]] bool on_process_path(const std::filesystem::path& dir);
+
 // The program a new terminal runs for `name` ("node"): the machine's Path,
 // then the user's, each folder tried with PATHEXT's endings (Windows); this
 // process's PATH elsewhere.
@@ -38,10 +41,13 @@ struct ShellFile {
 };
 [[nodiscard]] std::vector<ShellFile> shell_files(const std::filesystem::path& home, bool mac);
 [[nodiscard]] std::string shell_block(const std::filesystem::path& dir, bool fish);
+// A file that can't be read or written is left, the others done: Done
+// (or AlreadyDone) with `error` naming it; Failed when none could be.
 [[nodiscard]] PathChange add_to_shell_files(const std::filesystem::path& home, const std::filesystem::path& dir, bool mac,
                                             std::string& error);
 [[nodiscard]] PathChange remove_from_shell_files(const std::filesystem::path& home, std::string& error);
-[[nodiscard]] bool in_shell_files(const std::filesystem::path& home);
+// Whether ~/.profile has the block for `dir`.
+[[nodiscard]] bool in_shell_files(const std::filesystem::path& home, const std::filesystem::path& dir);
 
 // A Path value with `dir` added at the front or taken out; entries compared
 // without case and trailing '\' (Windows' rules). Exposed for tests.
