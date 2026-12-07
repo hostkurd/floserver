@@ -844,7 +844,7 @@ TEST_CASE("publisher: FloServer's installer is added with its notes, compared by
     CHECK(new_file(msi + " http://floserver.org/news", kTestCdn, cdn.files).error.find("plain https") !=
           std::string::npos);
     CHECK(new_file("php/8.5.13/php-8.5.13-nts-Win32-vs17-x64.zip https://floserver.org", kTestCdn, cdn.files)
-              .error.find("Only FloServer's installer") != std::string::npos);
+              .error.find("Only FloServer's own files") != std::string::npos);
     const AddResult added = new_file("  " + msi + "   https://floserver.org/news/1.2.0 ", kTestCdn, cdn.files);
     REQUIRE_MESSAGE(added.file, added.error);
     CHECK(added.file->path == msi);
@@ -904,6 +904,56 @@ TEST_CASE("publisher: FloServer's installer is added with its notes, compared by
     const AddResult second = new_file("app/1.3.0/FloServer-1.3.0-x64.msi", kTestCdn, carried);
     CHECK_FALSE(second.file.has_value());
     CHECK(second.error.find("remove it first") != std::string::npos);
+}
+
+TEST_CASE("publisher: the Linux package (D36.13) goes beside the installer and is carried over") {
+    FakeCdn cdn;
+    const auto now = at("2026-12-07T12:00:00Z");
+    const std::string msi = "app/1.2.0/FloServer-1.2.0-x64.msi";
+    const std::string tgz = "app/1.2.0/FloServer-1.2.0-linux-x64.tar.gz";
+    cdn.http.serve(kTestCdn + "/" + msi, {200, std::string("installer")});
+    cdn.http.serve(kTestCdn + "/" + tgz, {200, std::string("package")});
+
+    std::vector<PublishFile> files = cdn.files;
+    CheckContext ctx{cdn.http, kTestCdn};
+    for (const std::string& path : {msi, tgz}) {
+        const AddResult added = new_file(path + " https://floserver.org/news/1.2.0", kTestCdn, files);
+        REQUIRE_MESSAGE(added.file, added.error);
+        PublishFile f = *added.file;
+        check_file(ctx, f);
+        CHECK(f.state == CheckState::ByHand);
+        f.accepted = true;
+        files.push_back(f);
+    }
+    CHECK(files.back().title == "FloServer 1.2.0 (Linux)");
+    CHECK(files.back().detail.find("Linux package") != std::string::npos);
+    CHECK(files.back().detail.find("FloServer-1.2.0-linux-x64.tar.gz") != std::string::npos);
+    // One package at a time, as with the installer.
+    const AddResult again = new_file("app/1.3.0/FloServer-1.3.0-linux-x64.tar.gz", kTestCdn, files);
+    CHECK_FALSE(again.file.has_value());
+    CHECK(again.error.find("one Linux package") != std::string::npos);
+
+    const BuiltList built = build_next_list(kTestCdn, files, 4, now);
+    REQUIRE_MESSAGE(built.manifest_json, (built.errors.empty() ? "" : built.errors.front()));
+    const auto doc = nlohmann::json::parse(*built.manifest_json);
+    CHECK(doc["app"]["platform"] == "windows-x86_64");
+    REQUIRE(doc["apps"].size() == 1);
+    CHECK(doc["apps"][0]["urls"] == nlohmann::json::array({kTestCdn + "/" + tgz}));
+    CHECK(doc["apps"][0]["notes_url"] == "https://floserver.org/news/1.2.0");
+
+    cdn.http.serve(kTestCdn + "/manifest.json", {200, *built.manifest_json});
+    cdn.http.serve(kTestCdn + "/manifest.json.sig", {200, cdn.key.sign(*built.manifest_json, "test-key")});
+    const LiveResult live = fetch_live_list(cdn.http, kTestCdn, cdn.keys(), now);
+    REQUIRE_MESSAGE(live.list, live.error);
+    REQUIRE(live.list->apps.size() == 1);
+    std::vector<std::string> notes;
+    const std::vector<PublishFile> carried = files_from_live(*live.list, kTestCdn, notes);
+    CHECK(notes.empty());
+    REQUIRE(carried.size() == cdn.files.size() + 2);
+    CHECK(carried[carried.size() - 2].path == msi);
+    CHECK(carried.back().path == tgz);
+    CHECK(carried.back().title == "FloServer 1.2.0 (Linux)");
+    CHECK(carried.back().published);
 }
 
 TEST_CASE("publisher: Garnet, .NET and phpredis are compared with their original downloads (D30)") {

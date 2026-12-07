@@ -63,7 +63,12 @@ UpdateService::~UpdateService() {
     }
 }
 
-std::string UpdateService::file_name(const std::string& version) { return "FloServer-" + version + "-x64.msi"; }
+std::string UpdateService::file_name(const std::string& version, std::string_view platform) {
+    if (platform == kAppPlatformLinux) {
+        return "FloServer-" + version + "-linux-x64.tar.gz";
+    }
+    return "FloServer-" + version + "-x64.msi";
+}
 
 void UpdateService::start() {
     if (!transport_ || !config_.fetch_list) {
@@ -118,7 +123,8 @@ json UpdateService::status() const {
     const std::lock_guard lock(mutex_);
     json out = {{"state", state_name(static_cast<int>(state_))},
                 {"available", transport_ != nullptr && config_.fetch_list != nullptr},
-                {"current", config_.current_version}};
+                {"current", config_.current_version},
+                {"checks", checks_}};
     if (offered_) {
         out["version"] = offered_->version;
         out["size"] = offered_->size;
@@ -165,6 +171,7 @@ void UpdateService::run() {
             set_failed("unexpected error");
         }
         lock.lock();
+        ++checks_;
     }
 }
 
@@ -216,9 +223,10 @@ void UpdateService::check_now() {
         return;
     }
     const auto current = Version::parse(config_.current_version);
-    std::optional<AppRelease> app = list->app;
+    const AppRelease* const found = app_for(*list, config_.platform);
+    const std::optional<AppRelease> app = found ? std::optional<AppRelease>(*found) : std::nullopt;
     const auto offered = app ? Version::parse(app->version) : std::nullopt;
-    const bool newer = app && app->platform == config_.platform && current && offered && *offered > *current;
+    const bool newer = app && current && offered && *offered > *current;
     if (!newer) {
         // Nothing newer: an installer kept from before is this version's or older.
         remove_stale({});
@@ -230,7 +238,7 @@ void UpdateService::check_now() {
         file_.clear();
         return;
     }
-    const std::string name = file_name(app->version);
+    const std::string name = file_name(app->version, config_.platform);
     remove_stale(name);
     const fs::path target = updates_dir(config_.data_dir) / path_from_utf8(name);
     const RuntimeFile entry = app_download_entry(*app);

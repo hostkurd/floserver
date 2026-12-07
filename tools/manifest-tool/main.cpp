@@ -353,6 +353,8 @@ int build(const std::vector<std::string>& args) {
     }
     std::cout << "Wrote " << result.runtime_count << " runtimes and " << result.template_count << " templates"
               << (result.app_version.empty() ? std::string() : ", FloServer " + result.app_version)
+              << (result.linux_app_version.empty() ? std::string()
+                                                   : ", FloServer " + result.linux_app_version + " for Linux")
               << ", sequence " << options.sequence
               << ", expires " << mt::format_utc_time(options.now + std::chrono::days{options.days})
               << ".\nNext: sign it on the offline computer.\n";

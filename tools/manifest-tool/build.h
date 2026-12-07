@@ -16,8 +16,10 @@
 //
 // FloServer's own installer is app/<x.y.z>/FloServer-<x.y.z>-x64.msi (Q5):
 // it becomes the list's "app" entry (manifest.h), at most one, the newest.
-// It's HostKurd's own file, so nothing official checks it: as with Apache,
-// its SHA-256 is compared by hand (with the CI artifact's) and accepted.
+// The Linux package, app/<x.y.z>/FloServer-<x.y.z>-linux-x64.tar.gz (D36.13),
+// becomes an entry of "apps", at most one too. They're HostKurd's own files,
+// so nothing official checks them: as with Apache, their SHA-256 is compared
+// by hand (with the CI artifact's) and accepted.
 
 #include <chrono>
 #include <cstdint>
@@ -39,7 +41,8 @@ struct BuildOptions {
     // The project templates (D9): a JSON array, normally the built-in
     // templates.json. Each one's runtimes must be in the list.
     std::string templates_json = "[]";
-    // The installer's "What's new" page (https), for its "notes_url"; empty for none.
+    // The "What's new" page (https), for the installer's and the Linux
+    // package's "notes_url"; empty for none.
     std::string app_notes_url;
 };
 
@@ -49,7 +52,8 @@ struct BuildResult {
     std::vector<std::string> notes;  // files left out on purpose, e.g. source archives
     std::size_t runtime_count = 0;
     std::size_t template_count = 0;
-    std::string app_version;  // the installer listed, or empty
+    std::string app_version;        // the installer listed, or empty
+    std::string linux_app_version;  // the Linux package listed, or empty
 };
 
 [[nodiscard]] BuildResult build_manifest(std::string_view report_json, const BuildOptions& options);
@@ -81,9 +85,10 @@ struct OurBuild {
 // (<name>/<v>/<name>-<v>-<build>-<platform>.tar.gz), where it came from.
 [[nodiscard]] std::optional<OurBuild> our_build(const CdnPath& p);
 
-// FloServer's installer on the CDN: app/<version>/<app_file_name(version)>.
+// FloServer's installer on the CDN: app/<version>/<app_file_name(version)>,
+// and its Linux package: app/<version>/<app_file_name(version, "linux-x64")>.
 inline constexpr std::string_view kAppFolder = "app";
-[[nodiscard]] std::string app_file_name(std::string_view version);
+[[nodiscard]] std::string app_file_name(std::string_view version, std::string_view platform = "windows-x64");
 
 // "YYYY-MM-DDTHH:MM:SSZ"
 [[nodiscard]] std::string format_utc_time(std::chrono::sys_seconds t);

@@ -19,6 +19,7 @@ add_library(floserver_core STATIC
     src/php_settings.cpp
     src/phpmyadmin.cpp
     src/adminer.cpp
+    src/app_package.cpp
     src/mailpit.cpp
     src/mail_service.cpp
     src/garnet.cpp

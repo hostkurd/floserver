@@ -46,6 +46,7 @@ struct LiveList {
     std::size_t template_count = 0;
     std::string templates_json;  // the live "templates", compact JSON
     std::optional<core::AppRelease> app;  // the live "app"
+    std::vector<core::AppRelease> apps;   // the live "apps" (the Linux package)
 };
 
 struct LiveResult {

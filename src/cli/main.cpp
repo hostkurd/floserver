@@ -1,8 +1,10 @@
 // floserver: the command line (D2). Built as `floserver` and copied as the
 // short name `flo` (FloCMS's own CLI is `php flo`, a PHP script, so they don't clash).
 
+#include "floserver/core/app_package.h"
 #include "floserver/core/build_info.h"
 #include "floserver/core/encoding.h"
+#include "floserver/core/manifest.h"
 #include "floserver/core/integration.h"
 #include "floserver/core/ipc.h"
 #include "floserver/core/mailpit.h"
@@ -17,10 +19,12 @@
 #include "floserver/core/version.h"
 #include "floserver/core/service_client.h"
 #include "floserver/core/trust_store.h"
+#include "floserver/core/update_service.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cerrno>
 #include <csignal>
 #include <iomanip>
 #include <optional>
@@ -32,6 +36,12 @@
 #include <fcntl.h>
 #include <io.h>
 #include <shellapi.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;  // NOLINT(readability-redundant-declaration): POSIX gives no header for it
 #endif
 
 #include <fstream>
@@ -104,6 +114,9 @@ void print_help(std::ostream& out) {
 #endif
         << "  mcp                        For AI coding tools: a read-only MCP server on stdin/stdout\n"
         << "                             (Claude Code: claude mcp add floserver -- flo mcp)\n"
+#if !defined(_WIN32) && !defined(__APPLE__)
+        << "  update [--check]           Install the newest FloServer (--check: only say whether there is one)\n"
+#endif
         << "  version                    Show the version\n"
         << "  help                       Show this help\n";
 }
@@ -1301,6 +1314,164 @@ int autostart(const std::vector<std::string>& args) {
 #endif
 }
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+// Runs `program` with `args` in this terminal (its output shown as it comes)
+// and waits for it: its exit code, or nothing if it couldn't run.
+std::optional<int> run_here(const fs::path& program, const std::vector<std::string>& args) {
+    std::vector<std::string> owned{program.string()};
+    owned.insert(owned.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(owned.size() + 1);
+    for (std::string& a : owned) {
+        argv.push_back(a.data());
+    }
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    if (posix_spawn(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ) != 0) {
+        return std::nullopt;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return std::nullopt;
+        }
+    }
+    return WIFEXITED(status) ? std::optional<int>(WEXITSTATUS(status)) : std::nullopt;
+}
+#endif
+
+// flo update [--check] (D36.13): the Linux package updates itself. The
+// service checks the signed list and downloads the newer package (the
+// window's updates.check, update_service.h); flo unpacks it beside the
+// installed versions, checked against the list's SHA-256 once more, and runs
+// its install.sh --update, which stops FloServer, switches app/current to
+// the new version and starts it again.
+int update(const std::vector<std::string>& args) {
+    namespace core = floserver::core;
+    const bool only_check = args.size() == 2 && args[1] == "--check";
+    if (args.size() > 2 || (args.size() == 2 && !only_check)) {
+        std::cerr << "Usage: flo update [--check]\n";
+        return 2;
+    }
+#ifdef _WIN32
+    std::cout << "On Windows, FloServer's window offers updates (Settings -> General -> Updates).\n";
+    return 0;
+#elif defined(__APPLE__)
+    std::cout << "Updates come with FloServer's macOS app.\n";
+    return 0;
+#else
+    const auto self = core::sibling_program("flo");
+    const auto app = self ? core::package_app_folder(*self) : std::nullopt;
+    if (!app && !only_check) {
+        std::cerr << "This flo isn't from FloServer's Linux package (it runs from "
+                  << (self ? shown(self->parent_path()) : std::string("an unknown folder"))
+                  << "), so it can't update itself. flo update --check says whether there's a newer FloServer.\n";
+        return 1;
+    }
+    auto client = connect_or_start(std::chrono::seconds(15));
+    if (!client) {
+        return 1;
+    }
+    const auto started = client->call("updates.check");
+    if (!started || !started->ok) {
+        return print_refusal(started);
+    }
+    (void)std::signal(SIGINT, on_interrupt);
+    bool cancel_sent = false;
+    std::size_t last_width = 0;
+    nlohmann::json st;
+    // The check runs in the service: done once its count of finished checks
+    // has moved on from the one updates.check answered with.
+    const auto before = started->result.value("checks", std::uint64_t{0});
+    for (;;) {
+        if (g_interrupted != 0 && !cancel_sent) {
+            (void)client->call("updates.cancel");
+            cancel_sent = true;
+        }
+        const auto reply = client->call("updates.status");
+        if (!reply || !reply->ok || !reply->result.is_object()) {
+            std::cout << "\n";
+            return print_refusal(reply);
+        }
+        st = reply->result;
+        const std::string state = st.value("state", std::string());
+        const bool finished = st.value("checks", std::uint64_t{0}) > before;
+        std::string line;
+        if (state == "downloading") {
+            const auto done = st.value("done", std::uint64_t{0});
+            const auto total = st.value("size", std::uint64_t{0});
+            line = "Downloading FloServer " + st.value("version", std::string()) + ": " + human_bytes(done) + " of " +
+                   human_bytes(total);
+            if (total > 0) {
+                line += " (" + std::to_string(done * 100 / total) + "%)";
+            }
+        } else if (!finished) {
+            line = "Checking for a newer FloServer...";
+        }
+        if (!line.empty()) {
+            std::cout << "\r" << line << std::string(last_width > line.size() ? last_width - line.size() : 0, ' ')
+                      << std::flush;
+            last_width = line.size();
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
+        if (last_width > 0) {
+            std::cout << "\r" << std::string(last_width, ' ') << "\r";
+        }
+        break;
+    }
+    const std::string state = st.value("state", std::string());
+    const std::string current = st.value("current", std::string(core::kVersion));
+    if (cancel_sent) {
+        std::cout << "Update cancelled.\n";
+        return 130;
+    }
+    if (state == "failed") {
+        std::cerr << "Can't update: " << st.value("error", std::string("the check failed")) << "\n";
+        return 1;
+    }
+    if (state != "ready") {
+        std::cout << "FloServer " << current << " is the newest.\n";
+        return 0;
+    }
+    const std::string version = st.value("version", std::string());
+    if (only_check) {
+        std::cout << "FloServer " << version << " is ready to install (you have " << current
+                  << "). flo update installs it.\n";
+        return 0;
+    }
+    const auto sha = core::from_hex(st.value("sha256", std::string()));
+    const auto data = core::data_dir();
+    if (!sha || sha->size() != 32 || !data) {
+        std::cerr << "Can't update: the service didn't say which file it downloaded.\n";
+        return 1;
+    }
+    core::Sha256Digest digest{};
+    std::copy(sha->begin(), sha->end(), digest.begin());
+    // The file named as the service names it, not as its reply says.
+    const fs::path file =
+        core::updates_dir(*data) / core::UpdateService::file_name(version, core::kAppPlatformLinux);
+    std::string error;
+    std::cout << "Unpacking FloServer " << version << "...\n";
+    const auto unpacked = core::unpack_package(file, digest, version, *app, error);
+    if (!unpacked) {
+        std::cerr << "Can't update: " << error << "\n";
+        return 1;
+    }
+    client.reset();  // install.sh stops the service: nothing should hold it
+    const auto code = run_here("/bin/sh", {core::path_to_utf8(*unpacked / "install.sh"), "--update"});
+    std::error_code ec;
+    fs::remove_all(*unpacked, ec);
+    if (!code || *code != 0) {
+        std::cerr << "The update didn't finish (see above).\n";
+        return 1;
+    }
+    // The download has done its job: the service's next check clears it.
+    fs::remove(file, ec);
+    return 0;
+#endif
+}
+
 // The terminal shims (D10): the folder, its programs, and the user's PATH.
 int shims(const std::vector<std::string>& args) {
     namespace core = floserver::core;
@@ -2381,6 +2552,9 @@ int run_command(const std::vector<std::string>& args, const std::vector<fs::path
     }
     if (args[0] == "autostart") {
         return autostart(args);
+    }
+    if (args[0] == "update") {
+        return update(args);
     }
     if (args[0] == "check") {
         return check(paths.size() > 1 ? paths[1] : fs::current_path());

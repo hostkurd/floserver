@@ -142,6 +142,31 @@ std::optional<fs::path> executable_path() {
 #endif
 }
 
+fs::path stable_folder(const fs::path& folder) {
+#ifdef _WIN32
+    return folder;
+#else
+    if (folder.filename() != "bin") {
+        return folder;
+    }
+    const fs::path version_dir = folder.parent_path();
+    const fs::path current = version_dir.parent_path() / "current";
+    std::error_code ec;
+    if (version_dir.filename() == "current" || !fs::is_symlink(fs::symlink_status(current, ec)) || ec) {
+        return folder;
+    }
+    const fs::path target = fs::canonical(current, ec);
+    if (ec) {
+        return folder;
+    }
+    const fs::path here = fs::canonical(version_dir, ec);
+    if (ec || target != here) {
+        return folder;
+    }
+    return current / "bin";
+#endif
+}
+
 std::optional<fs::path> sibling_program(const std::string& name) {
     auto self = executable_path();
     if (!self) {
@@ -150,7 +175,7 @@ std::optional<fs::path> sibling_program(const std::string& name) {
 #ifdef _WIN32
     return self->parent_path() / (name + ".exe");
 #else
-    return self->parent_path() / name;
+    return stable_folder(self->parent_path()) / name;
 #endif
 }
 

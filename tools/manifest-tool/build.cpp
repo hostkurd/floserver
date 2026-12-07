@@ -226,7 +226,8 @@ std::string archive_of(std::string_view file) {
 // Runs the finished list through the app's own checks, signed with a
 // throwaway key, so the tool never writes a list the app would refuse.
 std::optional<std::string> self_check(const std::string& bytes, std::chrono::sys_seconds now,
-                                      std::size_t expected, std::size_t expected_templates, bool expected_app) {
+                                      std::size_t expected, std::size_t expected_templates, bool expected_app,
+                                      std::size_t expected_apps) {
     std::array<std::uint8_t, 32> seed{};
     seed.fill(0x5a);
     std::array<std::uint8_t, 64> secret{};
@@ -255,6 +256,9 @@ std::optional<std::string> self_check(const std::string& bytes, std::chrono::sys
     if (r.manifest->app.has_value() != expected_app) {
         return "the app doesn't read the FloServer installer that was written";
     }
+    if (r.manifest->apps.size() != expected_apps) {
+        return "the app doesn't read the FloServer packages that were written";
+    }
     return std::nullopt;
 }
 
@@ -282,17 +286,23 @@ Classified classify(const std::string& path) {
     const std::string& version = c.parts.version;
     const std::string& file = c.parts.file;
 
-    // FloServer's own installer: app/<x.y.z>/FloServer-<x.y.z>-x64.msi, the
-    // name CI gives it. HostKurd's file, so there's no official one to compare
-    // with: its SHA-256 is compared with the CI artifact's by hand.
+    // FloServer's own installer, app/<x.y.z>/FloServer-<x.y.z>-x64.msi, and
+    // Linux package, app/<x.y.z>/FloServer-<x.y.z>-linux-x64.tar.gz: the
+    // names CI gives them. HostKurd's files, so there's no official one to
+    // compare with: their SHA-256 is compared with the CI artifact's by hand.
     if (name == kAppFolder) {
         const auto v = Version::parse(version);
         if (!v || v->parts().size() != 3 || v->to_string() != version) {
             c.message = join({path, ": \"", version, "\" isn't a FloServer version such as 1.2.0"});
-        } else if (file != app_file_name(version)) {
-            c.message = join({path, ": FloServer's installer is named ", app_file_name(version)});
-        } else {
+        } else if (file == app_file_name(version)) {
             c.app = true;
+            c.parts.platform = "windows-x64";
+        } else if (file == app_file_name(version, "linux-x64")) {
+            c.app = true;
+            c.parts.platform = "linux-x64";
+        } else {
+            c.message = join({path, ": FloServer's installer is named ", app_file_name(version),
+                              " and its Linux package ", app_file_name(version, "linux-x64")});
         }
         return c;
     }
@@ -391,7 +401,10 @@ std::optional<OurBuild> our_build(const CdnPath& p) {
     return b;
 }
 
-std::string app_file_name(std::string_view version) {
+std::string app_file_name(std::string_view version, std::string_view platform) {
+    if (platform == "linux-x64") {
+        return join({"FloServer-", version, "-linux-x64.tar.gz"});
+    }
     return join({"FloServer-", version, "-x64.msi"});
 }
 
@@ -452,7 +465,8 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
     std::set<std::string> seen_runtimes;
     std::set<std::string> used_accepts;
     nlohmann::ordered_json runtimes = nlohmann::ordered_json::array();
-    nlohmann::ordered_json app;  // null until the report has FloServer's installer
+    nlohmann::ordered_json app;        // null until the report has FloServer's installer
+    nlohmann::ordered_json linux_app;  // ...its Linux package (the one entry of "apps")
     if (!options.app_notes_url.empty() && !is_plain_https_url(options.app_notes_url)) {
         fail("--app-notes must be a plain https address");
     }
@@ -475,7 +489,7 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
             if (state == "unchecked" && options.accepted.contains(path)) {
                 used_accepts.insert(path);
             } else if (state != "ok") {
-                fail(join({path, ": FloServer's installer is checked by hand: compare its SHA-256 with the CI "
+                fail(join({path, ": FloServer's own files are checked by hand: compare its SHA-256 with the CI "
                                  "artifact's, then pass --accept ", path}));
                 continue;
             }
@@ -489,23 +503,26 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
                 fail(path + ": the report has no valid sha256");
                 continue;
             }
-            if (!app.is_null()) {
-                fail(path + ": a second FloServer installer; the list names only the newest");
+            const bool is_linux = kind.parts.platform == "linux-x64";
+            nlohmann::ordered_json& entry = is_linux ? linux_app : app;
+            if (!entry.is_null()) {
+                fail(path + (is_linux ? ": a second FloServer Linux package; the list names only the newest"
+                                   : ": a second FloServer installer; the list names only the newest"));
                 continue;
             }
             std::string lower_sha = sha;
             std::transform(lower_sha.begin(), lower_sha.end(), lower_sha.begin(),
                            [](char c) { return (c >= 'A' && c <= 'F') ? static_cast<char>(c + 32) : c; });
-            app = nlohmann::ordered_json::object();
-            app["version"] = kind.parts.version;
-            app["platform"] = kAppPlatform;
-            app["urls"] = nlohmann::ordered_json::array({join({cdn, "/", path})});
-            app["size"] = f["size"].get<std::uint64_t>();
-            app["sha256"] = lower_sha;
+            entry = nlohmann::ordered_json::object();
+            entry["version"] = kind.parts.version;
+            entry["platform"] = is_linux ? kAppPlatformLinux : kAppPlatform;
+            entry["urls"] = nlohmann::ordered_json::array({join({cdn, "/", path})});
+            entry["size"] = f["size"].get<std::uint64_t>();
+            entry["sha256"] = lower_sha;
             if (!options.app_notes_url.empty()) {
-                app["notes_url"] = options.app_notes_url;
+                entry["notes_url"] = options.app_notes_url;
             }
-            result.app_version = kind.parts.version;
+            (is_linux ? result.linux_app_version : result.app_version) = kind.parts.version;
             continue;
         }
         if (!kind.entry) {
@@ -586,8 +603,9 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
     if (runtimes.empty()) {
         fail("the report has no runtimes to list");
     }
-    if (!options.app_notes_url.empty() && app.is_null()) {
-        fail("--app-notes: the report has no FloServer installer (app/<version>/FloServer-<version>-x64.msi)");
+    if (!options.app_notes_url.empty() && app.is_null() && linux_app.is_null()) {
+        fail("--app-notes: the report has no FloServer installer (app/<version>/FloServer-<version>-x64.msi) "
+             "or Linux package (app/<version>/FloServer-<version>-linux-x64.tar.gz)");
     }
 
     // Templates: read by the app's own rules, and every runtime they need listed.
@@ -630,9 +648,13 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
     if (!app.is_null()) {
         doc["app"] = app;
     }
+    if (!linux_app.is_null()) {
+        doc["apps"] = nlohmann::ordered_json::array({linux_app});
+    }
     std::string bytes = doc.dump(2) + "\n";
 
-    if (auto problem = self_check(bytes, options.now, runtimes.size(), result.template_count, !app.is_null())) {
+    if (auto problem = self_check(bytes, options.now, runtimes.size(), result.template_count, !app.is_null(),
+                                   linux_app.is_null() ? 0 : 1)) {
         fail(*problem);
         return result;
     }

@@ -62,14 +62,18 @@ struct World {
     std::unique_ptr<RuntimeService> runtimes;
     std::int64_t sequence = 1;
 
-    // The list, with `app` as its "app" entry (none when null).
-    void publish(const nlohmann::json& app) {
+    // The list, with `app` as its "app" entry (none when null), and `apps`
+    // as its "apps" (none when null).
+    void publish(const nlohmann::json& app, const nlohmann::json& apps = nullptr) {
         nlohmann::json doc = {{"schema", 1},
                               {"sequence", sequence++},
                               {"expires", "2026-12-01T00:00:00Z"},
                               {"runtimes", nlohmann::json::array()}};
         if (!app.is_null()) {
             doc["app"] = app;
+        }
+        if (!apps.is_null()) {
+            doc["apps"] = apps;
         }
         const std::string bytes = doc.dump();
         transport->fake.serve(kSource.manifest_url, {200, bytes});
@@ -139,6 +143,15 @@ nlohmann::json check_and_wait(UpdateService& u, const char* state) {
     return wait_until(u, [state](const nlohmann::json& s) {
         return s["state"] == state && s.contains("last_checked");
     });
+}
+
+// Checks, then waits until that check has finished, as flo update does:
+// the count of finished checks moves on.
+nlohmann::json check_finished(UpdateService& u) {
+    const auto before = u.status()["checks"].get<std::uint64_t>();
+    std::string error;
+    REQUIRE(u.check(error));
+    return wait_until(u, [before](const nlohmann::json& s) { return s["checks"].get<std::uint64_t>() > before; });
 }
 
 }  // namespace
@@ -322,6 +335,45 @@ TEST_CASE("updates: none where there's no transport") {
 
 TEST_CASE("updates: the installer's name") {
     CHECK(UpdateService::file_name("1.2.0") == "FloServer-1.2.0-x64.msi");
+    CHECK(UpdateService::file_name("1.2.0", kAppPlatformLinux) == "FloServer-1.2.0-linux-x64.tar.gz");
+}
+
+TEST_CASE("updates (D36.13): Linux takes its package from \"apps\", never the Windows installer") {
+    World w;
+    const std::string package = std::string("tar.gz bytes, ") + std::string(300, 'y');
+    const std::string url = "https://cdn.example.org/app/1.3.0/FloServer-1.3.0-linux-x64.tar.gz";
+    const nlohmann::json package_entry = {{"version", "1.3.0"},
+                                          {"platform", "linux-x86_64"},
+                                          {"urls", {url}},
+                                          {"size", package.size()},
+                                          {"sha256", sha256_hex(package)}};
+    w.transport->fake.serve(url, {200, package});
+    w.serve_msi("1.4.0", w.msi);
+    UpdateServiceConfig c = w.config();
+    c.platform = std::string(kAppPlatformLinux);
+    UpdateService u(c, w.transport);
+    u.start();
+
+    // Only a newer Windows installer: nothing for Linux.
+    w.publish(w.app("1.4.0", w.msi));
+    CHECK(u.status()["checks"] == 0);
+    nlohmann::json s = check_finished(u);
+    CHECK(s["state"] == "idle");
+    CHECK_FALSE(s.contains("version"));
+    CHECK(s["checks"] == 1);
+    CHECK(w.transport->fake.requests(msi_url("1.4.0")) == 0);
+
+    // Both: Linux downloads its own.
+    w.publish(w.app("1.4.0", w.msi), nlohmann::json::array({package_entry}));
+    s = check_finished(u);
+    INFO(s.dump(2));
+    CHECK(s["checks"] == 2);
+    CHECK(s["state"] == "ready");
+    CHECK(s["version"] == "1.3.0");
+    const fs::path ready = w.updates() / "FloServer-1.3.0-linux-x64.tar.gz";
+    CHECK(s["file"] == path_to_utf8(ready));
+    CHECK(read_file(ready) == package);
+    CHECK(w.transport->fake.requests(msi_url("1.4.0")) == 0);
 }
 
 TEST_CASE("updates: versions compare as numbers, 1.10.0 after 1.9.0") {

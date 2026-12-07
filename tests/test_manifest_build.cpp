@@ -377,6 +377,63 @@ TEST_CASE("the installer's path, its notes and a second installer are checked") 
     CHECK(has_error_with(build_manifest(report.dump(), o), "a second FloServer installer"));
 }
 
+TEST_CASE("the Linux package (D36.13) becomes an entry of \"apps\", beside the installer") {
+    const std::string msi = "app/1.2.0/FloServer-1.2.0-x64.msi";
+    const std::string tgz = "app/1.2.0/FloServer-1.2.0-linux-x64.tar.gz";
+    CHECK(describe_cdn_path(tgz).listable);
+    CHECK(describe_cdn_path(tgz).platform == "linux-x64");
+    CHECK(describe_cdn_path(msi).platform == "windows-x64");
+    CHECK(app_file_name("1.2.0", "linux-x64") == "FloServer-1.2.0-linux-x64.tar.gz");
+
+    auto report = real_report();
+    report["files"].push_back({{"path", msi}, {"size", 9437184}, {"sha256", std::string(64, 'c')}, {"result", "ok"}});
+    report["files"].push_back(
+        {{"path", tgz}, {"size", 20971520}, {"sha256", std::string(64, 'd')}, {"result", "unchecked"}});
+    auto o = options();
+    // Checked by hand, as the installer is.
+    auto r = build_manifest(report.dump(), o);
+    CHECK(has_error_with(r, "then pass --accept " + tgz));
+
+    o.accepted.insert(tgz);
+    o.app_notes_url = "https://floserver.org/news/1.2.0";
+    r = build_manifest(report.dump(), o);
+    REQUIRE_MESSAGE(r.manifest_json, (r.errors.empty() ? "" : r.errors.front()));
+    CHECK(r.app_version == "1.2.0");
+    CHECK(r.linux_app_version == "1.2.0");
+    const auto doc = json::parse(*r.manifest_json);
+    CHECK(doc["app"]["platform"] == "windows-x86_64");  // the Windows copies out there read only this
+    REQUIRE(doc["apps"].size() == 1);
+    CHECK(doc["apps"][0] == json{{"version", "1.2.0"},
+                                 {"platform", "linux-x86_64"},
+                                 {"urls", {"https://cdn.floserver.org/" + tgz}},
+                                 {"size", 20971520},
+                                 {"sha256", std::string(64, 'd')},
+                                 {"notes_url", "https://floserver.org/news/1.2.0"}});
+
+    // The package alone, and its notes.
+    auto alone = real_report();
+    alone["files"].push_back({{"path", tgz}, {"size", 10}, {"sha256", std::string(64, 'a')}, {"result", "ok"}});
+    auto with_notes = options();
+    with_notes.app_notes_url = "https://floserver.org/news/1.2.0";
+    r = build_manifest(alone.dump(), with_notes);
+    REQUIRE_MESSAGE(r.manifest_json, (r.errors.empty() ? "" : r.errors.front()));
+    CHECK_FALSE(json::parse(*r.manifest_json).contains("app"));
+    CHECK(json::parse(*r.manifest_json)["apps"].size() == 1);
+
+    // A second package; a wrong name.
+    alone["files"].push_back({{"path", "app/1.3.0/FloServer-1.3.0-linux-x64.tar.gz"},
+                              {"size", 10},
+                              {"sha256", std::string(64, 'a')},
+                              {"result", "ok"}});
+    CHECK(has_error_with(build_manifest(alone.dump(), options()), "a second FloServer Linux package"));
+    auto wrong = real_report();
+    wrong["files"].push_back({{"path", "app/1.2.0/FloServer-1.2.0-linux.tar.gz"},
+                              {"size", 10},
+                              {"sha256", std::string(64, 'a')},
+                              {"result", "ok"}});
+    CHECK(has_error_with(build_manifest(wrong.dump(), options()), "its Linux package FloServer-1.2.0-linux-x64.tar.gz"));
+}
+
 TEST_CASE("Garnet, its .NET runtime and phpredis per PHP series are listed (D30)") {
     const auto file = [](const std::string& path, const char* sha) {
         return json{{"path", path}, {"size", 1000}, {"sha256", sha}, {"result", "ok"}};
