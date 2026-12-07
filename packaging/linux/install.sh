@@ -12,7 +12,7 @@
 #   ./install.sh --uninstall --purge   ...and delete the data folder too
 #
 # Where things go:
-#   <data>/app/<version>/   this folder's bin/, install.sh, VERSION, LICENSE
+#   <data>/app/<version>/   this folder's bin/, install.sh, VERSION, LICENSE.txt
 #   <data>/app/current      a link to the version in use
 #   ~/.local/bin/flo        a link to <data>/app/current/bin/flo
 # <data> is FloServer's data folder: $XDG_DATA_HOME/floserver, or
@@ -64,22 +64,32 @@ if [ -z "$data" ]; then
         *) data=$HOME/.local/share/floserver ;;
     esac
 fi
-# What it really is (links, //, . and .. resolved), so the checks below
-# compare like with like: never /, the home folder or a folder above it.
-if [ -d "$data" ]; then
-    data=$(CDPATH='' cd -P -- "$data" && pwd -P) || fail "can't open the data folder $data"
-fi
+# What it really is (links, //, . and .. resolved), so the checks compare
+# like with like: never /, the home folder or a folder above it. An install
+# makes it first, so it's always the resolved path that's written down.
+given=$data
 data=$(printf '%s\n' "$data" | sed 's#//*#/#g; s#/$##')
-home_real=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P) || home_real=$HOME
 case "$data" in
-    ''|/*/..|/*/../*|/*/.|/*/./*) fail "FloServer's data folder can't be $data" ;;
-    /*) ;;
-    *) fail "FloServer's data folder can't be $data" ;;
+    ''|*/..|*/../*|*/.|*/./*) fail "FloServer's data folder can't be $given" ;;
+esac
+home_real=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P) || home_real=$HOME
+case "$home_real/" in
+    "$data"/*) fail "FloServer's data folder can't be $given: it holds your home folder" ;;
+esac
+if [ "$mode" = install ]; then
+    mkdir -p -- "$data" || fail "can't make the data folder $given"
+fi
+if [ -d "$data" ]; then
+    data=$(CDPATH='' cd -P -- "$data" && pwd -P) || fail "can't open the data folder $given"
+fi
+case "$data" in
+    ''|/) fail "FloServer's data folder can't be $given" ;;
 esac
 case "$home_real/" in
-    "$data"/*) fail "FloServer's data folder can't be $data: it holds your home folder" ;;
+    "$data"/*) fail "FloServer's data folder can't be $given: it holds your home folder" ;;
 esac
 app=$data/app
+given_app=$(printf '%s\n' "$given" | sed 's#//*#/#g; s#/$##')/app
 bin_dir=$HOME/.local/bin
 link=$bin_dir/flo
 
@@ -87,7 +97,7 @@ link=$bin_dir/flo
 link_is_ours() {
     [ -L "$link" ] || return 1
     case "$(readlink "$link")" in
-        "$app"/*) return 0 ;;
+        "$app"/*|"$given_app"/*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -114,10 +124,26 @@ systemd_unit_active() {
     command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet floserver.service 2>/dev/null
 }
 
-# Only a folder FloServer made is deleted by --purge: it has FloServer's
-# own folders in it.
+# Only a folder FloServer made is deleted by --purge: the package's current
+# link, or the runtime list's state the service keeps.
 is_floserver_data() {
-    [ -d "$data/app" ] || [ -d "$data/state" ] || [ -d "$data/runtimes" ]
+    [ -L "$app/current" ] || [ -f "$data/state/manifest-state.json" ] || [ -f "$data/state/manifest.json" ]
+}
+
+# Only FloServer's own entries of <data>/app go (a project's app/ folder,
+# with FLOSERVER_DATA_DIR pointed at it by mistake, stays).
+remove_app_folder() {
+    [ -d "$app" ] || return 0
+    for dir in "$app"/* "$app"/.incoming-* "$app"/.replaced-* "$app"/.current-* "$app"/.unpacked-*; do
+        [ -e "$dir" ] || [ -L "$dir" ] || continue
+        name=${dir##*/}
+        case "$name" in
+            current) [ -L "$dir" ] && rm -f -- "$dir" ;;
+            .incoming-*|.replaced-*|.current-*|.unpacked-*) rm -rf -- "$dir" ;;
+            *) if is_version "$name" && [ -f "$dir/bin/flo" ] && [ ! -L "$dir" ]; then rm -rf -- "$dir"; fi ;;
+        esac
+    done
+    rmdir -- "$app" 2>/dev/null || say "Note: $app has files FloServer didn't put there, so it was left."
 }
 
 uninstall() {
@@ -148,7 +174,7 @@ uninstall() {
     if link_is_ours; then
         rm -f -- "$link"
     fi
-    rm -rf -- "$app"
+    remove_app_folder
     if [ "$purge_ok" = yes ]; then
         rm -rf -- "$data"
         say "FloServer and its data folder ($data) are removed. Your project folders are untouched."
@@ -286,7 +312,6 @@ else
 fi
 
 # 6. Running again (a first install starts it).
-restarted=yes
 if [ -z "$old" ] || [ "$was_running" = yes ]; then
     if [ "$via_systemd" = yes ] && systemctl --user start floserver.service 2>/dev/null; then
         :
@@ -294,6 +319,7 @@ if [ -z "$old" ] || [ "$was_running" = yes ]; then
         "$flo" service start >/dev/null || say "Note: FloServer didn't start (flo service start tries again)."
     fi
 fi
+restarted=yes
 
 # 7. The previous version stays (installing the same version again: the
 #    newest other one); older ones go, and copies an interrupted run left.
@@ -304,11 +330,12 @@ if [ "$keep" = "$version" ] || [ -z "$keep" ]; then
         if is_version "$name" && [ "$name" != "$version" ] && [ ! -L "$dir" ]; then printf '%s\n' "$name"; fi
     done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
 fi
-for dir in "$app"/* "$app"/.incoming-* "$app"/.replaced-* "$app"/.current-*; do
+for dir in "$app"/* "$app"/.incoming-* "$app"/.replaced-* "$app"/.current-* "$app"/.unpacked-*; do
     [ -e "$dir" ] || [ -L "$dir" ] || continue
     name=${dir##*/}
     case "$name" in
         .incoming-*|.replaced-*|.current-*) rm -rf -- "$dir" ;;
+        .unpacked-*) if [ "$dir" != "$src" ]; then rm -rf -- "$dir"; fi ;;
         *) if is_version "$name" && [ "$name" != "$version" ] && [ "$name" != "$keep" ] && [ ! -L "$dir" ]; then
                rm -rf -- "$dir"
            fi ;;

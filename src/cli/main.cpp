@@ -1382,7 +1382,7 @@ int update(const std::vector<std::string>& args) {
     // install.sh finds the data folder as FloServer does (XDG_DATA_HOME,
     // FLOSERVER_DATA_DIR): it must be the one this flo is installed in.
     std::error_code ec;
-    if (app && fs::weakly_canonical(app->parent_path(), ec) != fs::weakly_canonical(*data, ec)) {
+    if (app && !only_check && fs::weakly_canonical(app->parent_path(), ec) != fs::weakly_canonical(*data, ec)) {
         std::cerr << "This flo is installed in " << shown(app->parent_path()) << ", but FloServer's folder is "
                   << shown(*data) << " here (XDG_DATA_HOME or FLOSERVER_DATA_DIR differs from when it was "
                   << "installed). Update from a terminal where they match.\n";
@@ -1409,17 +1409,15 @@ int update(const std::vector<std::string>& args) {
     // reaches the one updates.check named.
     const auto wait_for =
         started->result.value("wait_for", started->result.value("checks", std::uint64_t{0}) + 1);
-    bool cancelling = false;  // Ctrl+C during the download: cancelled, waiting for it to end
     for (;;) {
-        if (g_interrupted != 0 && !cancelling) {
+        if (g_interrupted != 0) {
+            // A download stops; a check the service finishes on its own.
             const auto cancel = client->call("updates.cancel");
-            if (!(cancel && cancel->ok && cancel->result.value("cancelled", false))) {
-                // Nothing downloading yet: the service finishes its check on its own.
-                clear_line();
-                std::cout << "Stopped waiting; nothing was installed.\n";
-                return 130;
-            }
-            cancelling = true;
+            clear_line();
+            std::cout << (cancel && cancel->ok && cancel->result.value("cancelled", false)
+                              ? "Update cancelled.\n"
+                              : "Stopped waiting; nothing was installed.\n");
+            return 130;
         }
         const auto reply = client->call("updates.status");
         if (!reply || !reply->ok || !reply->result.is_object()) {
@@ -1429,7 +1427,7 @@ int update(const std::vector<std::string>& args) {
         st = reply->result;
         const std::string state = st.value("state", std::string());
         const bool finished = st.value("checks", std::uint64_t{0}) >= wait_for;
-        if (only_check && state == "downloading" && !cancelling) {
+        if (only_check && state == "downloading") {
             break;  // the answer is known: there's a newer one
         }
         std::string line;
@@ -1441,7 +1439,7 @@ int update(const std::vector<std::string>& args) {
             if (total > 0) {
                 line += " (" + std::to_string(done * 100 / total) + "%)";
             }
-        } else if (!finished) {
+        } else if (!finished || state == "checking") {
             line = "Checking for a newer FloServer...";
         }
         if (line.empty()) {
@@ -1456,10 +1454,6 @@ int update(const std::vector<std::string>& args) {
     clear_line();
     const std::string state = st.value("state", std::string());
     const std::string current = st.value("current", std::string(core::kVersion));
-    if (cancelling) {
-        std::cout << "Update cancelled.\n";
-        return 130;
-    }
     if (state == "failed") {
         std::cerr << "Can't update: " << st.value("error", std::string("the check failed")) << "\n";
         return 1;

@@ -102,7 +102,9 @@ bool UpdateService::check(std::string& error, std::uint64_t* wait_for) {
             return false;
         }
         // One already on its way answers this one too.
-        const bool answered = running_ && (state_ == State::Checking || state_ == State::Downloading);
+        // ...unless it's being cancelled: then it answers nothing.
+        const bool answered =
+            running_ && !cancel_ && (state_ == State::Checking || state_ == State::Downloading);
         if (!answered) {
             check_wanted_ = true;
         }

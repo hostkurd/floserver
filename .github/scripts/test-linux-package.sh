@@ -56,7 +56,7 @@ grep -rq "$app/current/bin/floserverd" "$HOME/.config/systemd/user/floserver.ser
 # 2. The service's update check, through flo, against the live list.
 out=$("$flo" update --check 2>&1) || fail "flo update --check failed: $out"
 echo "$out"
-grep -q "is the newest\|is ready to install" <<<"$out" || fail "flo update --check said: $out"
+grep -q "is the newest\|is available" <<<"$out" || fail "flo update --check said: $out"
 
 # 3. The same version again, over the running copy: stopped, swapped, started.
 pid_before=$("$flo" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
@@ -121,7 +121,25 @@ if FLOSERVER_DATA_DIR="$HOME/not-floserver" "$app/current/install.sh" --uninstal
   fail "--purge accepted a folder that isn't FloServer's"
 fi
 [ -f "$HOME/not-floserver/file" ] || fail "--purge deleted a folder that isn't FloServer's"
+# A project's app/ folder, with FLOSERVER_DATA_DIR pointed at it by mistake,
+# stays: only FloServer's own entries of app/ go.
+mkdir -p "$HOME/site/app/Http" && echo '<?php' > "$HOME/site/app/Http/Kernel.php"
+FLOSERVER_DATA_DIR="$HOME/site" "$app/current/install.sh" --uninstall >/dev/null 2>&1 || true
+FLOSERVER_DATA_DIR="$HOME/site" "$app/current/install.sh" --uninstall --purge >/dev/null 2>&1 || true
+[ -f "$HOME/site/app/Http/Kernel.php" ] || fail "--uninstall deleted a project's app folder"
 "$app/current/install.sh" --uninstall --purge || fail "--uninstall --purge failed"
+
+# A data folder reached through a link: what's written down is the real
+# path, so a second run still knows ~/.local/bin/flo is its own.
+ln -s "$HOME" "$HOME/homelink"
+export XDG_DATA_HOME=$HOME/homelink/xdg
+"$top/install.sh" --no-autostart --no-shims >/dev/null || fail "install through a linked folder failed"
+out=$("$top/install.sh" 2>&1) || fail "installing again through a linked folder failed: $out"
+grep -q "someone else's" <<<"$out" && fail "a linked data folder made ~/.local/bin/flo someone else's"
+"$HOME/xdg/floserver/app/current/install.sh" --uninstall --purge >/dev/null || fail "uninstall through a linked folder failed"
+[ ! -L "$HOME/.local/bin/flo" ] || fail "~/.local/bin/flo was left after uninstall through a linked folder"
+[ ! -e "$HOME/xdg/floserver" ] || fail "--purge through a linked folder left the data"
+unset XDG_DATA_HOME
 [ ! -e "$data" ] || fail "--purge left the data folder"
 echo "The Linux package installs, updates and removes cleanly."
 EOS
