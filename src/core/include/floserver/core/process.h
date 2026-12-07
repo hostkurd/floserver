@@ -48,8 +48,17 @@ namespace floserver::core {
                                               bool* timed_out = nullptr);
 
 // The name of a sibling program in the same folder as this one, with ".exe" on
-// Windows: sibling_program("floserverd").
+// Windows: sibling_program("floserverd"). In the Linux package it's named
+// through <app>/current (stable_folder), so what's written down with it (the
+// autostart entry, an AI tool's settings) still works after an update.
 [[nodiscard]] std::optional<std::filesystem::path> sibling_program(const std::string& name);
+
+// The Linux package (D36.13) keeps each version in <app>/<version>/bin and
+// points the symbolic link <app>/current at the version in use. For a
+// <app>/<version>/bin that <app>/current points at: <app>/current/bin. Any
+// other folder (a build folder, a version that's no longer current, Windows)
+// as it is.
+[[nodiscard]] std::filesystem::path stable_folder(const std::filesystem::path& folder);
 
 // Waits for another process to end, by its id. Made before that process is
 // asked to quit, so its id can't be reused meanwhile (on Windows it holds the

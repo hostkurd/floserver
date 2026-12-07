@@ -276,6 +276,18 @@ LiveResult fetch_live_list(HttpTransport& http, std::string_view cdn,
     live.template_count = opened.manifest->templates.size();
     live.templates_json = doc.is_object() && doc.contains("templates") ? doc["templates"].dump() : "[]";
     live.app = opened.manifest->app;
+    live.apps = opened.manifest->apps;
+    if (doc.is_object() && doc.contains("apps") && doc["apps"].is_array()) {
+        for (const auto& entry : doc["apps"]) {
+            if (entry.is_object() && entry.contains("urls") && entry["urls"].is_array()) {
+                for (const auto& u : entry["urls"]) {
+                    if (u.is_string()) {
+                        live.app_urls.push_back(u.get<std::string>());
+                    }
+                }
+            }
+        }
+    }
     result.list = std::move(live);
     return result;
 }
@@ -355,16 +367,20 @@ std::vector<PublishFile> files_from_live(const LiveList& live, std::string_view 
         f.sha256 = to_hex(r.sha256);
         files.push_back(std::move(f));
     }
+    std::vector<core::AppRelease> apps = live.apps;
     if (live.app) {
-        const core::AppRelease& app = *live.app;
+        apps.insert(apps.begin(), *live.app);
+    }
+    for (const core::AppRelease& app : apps) {
         const std::string_view url = app.urls.empty() ? std::string_view() : std::string_view(app.urls.front());
+        const std::string title =
+            file_title(kAppFolder, app.version, "", app.platform == core::kAppPlatformLinux ? "linux-x64" : "");
         if (!url.starts_with(prefix)) {
-            notes.push_back(runtime_title(kAppFolder, app.version) + " isn't on " + std::string(cdn) +
-                            " and is left out");
+            notes.push_back(title + " isn't on " + std::string(cdn) + " and is left out");
         } else {
             PublishFile f;
             f.path = std::string(url.substr(prefix.size()));
-            f.title = runtime_title(kAppFolder, app.version);
+            f.title = title;
             f.published = true;
             f.size = app.size;
             f.sha256 = to_hex(app.sha256);
@@ -392,7 +408,8 @@ AddResult new_file(std::string_view text, std::string_view cdn,
     while (text.starts_with('/')) {
         text.remove_prefix(1);
     }
-    // FloServer's installer: "app/1.2.0/FloServer-1.2.0-x64.msi https://floserver.org/news/1.2.0".
+    // FloServer's installer: "app/1.2.0/FloServer-1.2.0-x64.msi https://floserver.org/news/1.2.0"
+    // (and its Linux package, app/1.2.0/FloServer-1.2.0-linux-x64.tar.gz).
     std::string notes;
     if (const std::size_t gap = text.find_first_of(" \t"); gap != std::string_view::npos) {
         std::string_view after = text.substr(gap);
@@ -402,11 +419,11 @@ AddResult new_file(std::string_view text, std::string_view cdn,
         }
         notes = std::string(after);
         if (!text.starts_with(std::string(kAppFolder) + "/")) {
-            result.error = "Only FloServer's installer takes an address after its path (its What's new page).";
+            result.error = "Only FloServer's own files take an address after their path (the What's new page).";
             return result;
         }
         if (!is_plain_https_url(notes)) {
-            result.error = "The What's new address after the installer's path must be a plain https address.";
+            result.error = "The What's new address after the path must be a plain https address.";
             return result;
         }
     }
@@ -432,9 +449,11 @@ AddResult new_file(std::string_view text, std::string_view cdn,
             result.error = "That file is already in the list.";
             return result;
         }
-        if (app && f.path.starts_with(std::string(kAppFolder) + "/")) {
-            result.error = f.title + " is already in the list (" + f.path +
-                           "). The list names one installer: remove it first to replace it.";
+        if (app && f.path.starts_with(std::string(kAppFolder) + "/") &&
+            describe_cdn_path(f.path).platform == p.platform) {
+            result.error = f.title + " is already in the list (" + f.path + "). The list names one " +
+                           (p.platform == "linux-x64" ? "Linux package" : "installer") +
+                           ": remove it first to replace it.";
             return result;
         }
         if (f.title == file_title(p.runtime, p.version, p.variant, p.platform)) {
@@ -459,6 +478,11 @@ OfficialSource official_source(std::string_view path) {
     const std::string& v = p.version;
     s.name = p.file;
     using Kind = OfficialSource::Kind;
+    if (p.runtime == kAppFolder) {
+        // FloServer's own installer and Linux package: compared with the CI artifact.
+        s.kind = Kind::ByHand;
+        return s;
+    }
     if (const auto ours = our_build(p)) {
         // D36.3: our build's release has a .sha256 next to each file (its
         // asset name, without the build number the CDN name carries).
@@ -557,9 +581,8 @@ OfficialSource official_source(std::string_view path) {
                       "pgsql/share/postgres.bki"};
         // The script's $keep: everything EDB ships in these is in ours.
         s.kept = {"pgsql/bin/", "pgsql/lib/", "pgsql/share/", "pgsql/include/"};
-    } else if (p.runtime == "apache" || p.runtime == kAppFolder) {
-        // Apache Lounge publishes no checksum list; FloServer's installer is
-        // HostKurd's own, compared with the CI artifact.
+    } else if (p.runtime == "apache") {
+        // Apache Lounge publishes no checksum list.
         s.kind = Kind::ByHand;
     }
     return s;
@@ -900,9 +923,11 @@ void check_file(CheckContext& ctx, PublishFile& file) {
         // Only a project that publishes no checksum at all (Apache Lounge),
         // and FloServer's own installer.
         file.state = CheckState::ByHand;
-        file.detail = describe_cdn_path(file.path).runtime == kAppFolder
-                          ? "FloServer's own installer. Compare its SHA-256 with the CI build's artifact "
-                            "(the FloServer-<version>-x64.msi it uploaded): " + file.sha256
+        const CdnPath p = describe_cdn_path(file.path);
+        file.detail = p.runtime == kAppFolder
+                          ? "FloServer's own " + std::string(p.platform == "linux-x64" ? "Linux package" : "installer") +
+                                ". Compare its SHA-256 with the CI build's artifact (the " + p.file +
+                                " it uploaded): " + file.sha256
                           : "Its project publishes no checksum list. Compare its SHA-256 with the one on its "
                             "download page: " + file.sha256;
     } else if (!official) {
@@ -986,8 +1011,8 @@ BuiltList build_next_list(std::string_view cdn, const std::vector<PublishFile>& 
 
     nlohmann::ordered_json list = nlohmann::ordered_json::array();
     for (const PublishFile& f : files) {
-        if (describe_cdn_path(f.path).runtime == kAppFolder) {
-            options.app_notes_url = f.notes_url;
+        if (const CdnPath p = describe_cdn_path(f.path); p.runtime == kAppFolder) {
+            (p.platform == "linux-x64" ? options.linux_app_notes_url : options.app_notes_url) = f.notes_url;
         }
         std::string result;
         if (f.state == CheckState::Ok) {

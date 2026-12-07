@@ -1,6 +1,7 @@
 // Runs the real floserverd from the build: start, status, a second copy,
 // an unknown request, the project list, stop.
 
+#include "floserver/core/manifest.h"
 #include "floserver/core/ipc.h"
 #include "floserver/core/paths.h"
 #include "floserver/core/process.h"
@@ -77,21 +78,26 @@ TEST_CASE("the real service starts, answers, refuses a second copy and stops") {
     CHECK_FALSE(unknown->ok);
     CHECK(unknown->error_code == "unknown_method");
 
-    // App updates (Q5): the methods are there; outside Windows (until the
-    // Linux and macOS packages, D36.13) they say updates aren't available here.
+    // App updates (Q5): the methods are there; on Windows and Linux x86-64
+    // (the Linux package, D36.13) updates are available, elsewhere (macOS
+    // until its package) they say they aren't.
     const auto updates = client->call("updates.status");
     REQUIRE(updates.has_value());
     REQUIRE(updates->ok);
     CHECK(updates->result.value("current", std::string()) == status->result.value("version", std::string()));
-#ifndef _WIN32
-    CHECK(updates->result["available"] == false);
-    CHECK(updates->result["state"] == "failed");
-    CHECK_FALSE(updates->result.value("error", std::string()).empty());
-    const auto check = client->call("updates.check");
-    REQUIRE(check.has_value());
-    CHECK_FALSE(check->ok);
-    CHECK(check->error_code == "updates_unavailable");
-#endif
+    CHECK(updates->result["checks"] == 0);  // the first check waits a minute
+    if (floserver::core::this_app_platform().empty()) {
+        CHECK(updates->result["available"] == false);
+        CHECK(updates->result["state"] == "failed");
+        CHECK_FALSE(updates->result.value("error", std::string()).empty());
+        const auto check = client->call("updates.check");
+        REQUIRE(check.has_value());
+        CHECK_FALSE(check->ok);
+        CHECK(check->error_code == "updates_unavailable");
+    } else {
+        CHECK(updates->result["available"] == true);
+        CHECK(updates->result["state"] == "idle");
+    }
     const auto cancel = client->call("updates.cancel");
     REQUIRE(cancel.has_value());
     REQUIRE(cancel->ok);

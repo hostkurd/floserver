@@ -63,7 +63,12 @@ UpdateService::~UpdateService() {
     }
 }
 
-std::string UpdateService::file_name(const std::string& version) { return "FloServer-" + version + "-x64.msi"; }
+std::string UpdateService::file_name(const std::string& version, std::string_view platform) {
+    if (platform == kAppPlatformLinux) {
+        return "FloServer-" + version + "-linux-x64.tar.gz";
+    }
+    return "FloServer-" + version + "-x64.msi";
+}
 
 void UpdateService::start() {
     if (!transport_ || !config_.fetch_list) {
@@ -85,7 +90,7 @@ void UpdateService::stop() {
     wake_.notify_all();
 }
 
-bool UpdateService::check(std::string& error) {
+bool UpdateService::check(std::string& error, std::uint64_t* wait_for) {
     if (!transport_ || !config_.fetch_list) {
         error = "updates aren't available on this platform yet";
         return false;
@@ -97,8 +102,15 @@ bool UpdateService::check(std::string& error) {
             return false;
         }
         // One already on its way answers this one too.
-        if (state_ != State::Checking && state_ != State::Downloading) {
+        // ...unless it's being cancelled: then it answers nothing.
+        const bool answered =
+            running_ && !cancel_ && (state_ == State::Checking || state_ == State::Downloading);
+        if (!answered) {
             check_wanted_ = true;
+        }
+        if (wait_for != nullptr) {
+            // The one under way is counted first; then the one asked for.
+            *wait_for = checks_ + (running_ ? 1 : 0) + (answered ? 0 : 1);
         }
     }
     wake_.notify_all();
@@ -118,7 +130,8 @@ json UpdateService::status() const {
     const std::lock_guard lock(mutex_);
     json out = {{"state", state_name(static_cast<int>(state_))},
                 {"available", transport_ != nullptr && config_.fetch_list != nullptr},
-                {"current", config_.current_version}};
+                {"current", config_.current_version},
+                {"checks", checks_}};
     if (offered_) {
         out["version"] = offered_->version;
         out["size"] = offered_->size;
@@ -155,6 +168,7 @@ void UpdateService::run() {
         }
         // Asked or due: the next daily check counts from this one.
         check_wanted_ = false;
+        running_ = true;
         next = std::chrono::steady_clock::now() + config_.every;
         lock.unlock();
         try {
@@ -165,6 +179,8 @@ void UpdateService::run() {
             set_failed("unexpected error");
         }
         lock.lock();
+        ++checks_;
+        running_ = false;
     }
 }
 
@@ -216,9 +232,10 @@ void UpdateService::check_now() {
         return;
     }
     const auto current = Version::parse(config_.current_version);
-    std::optional<AppRelease> app = list->app;
+    const AppRelease* const found = app_for(*list, config_.platform);
+    const std::optional<AppRelease> app = found ? std::optional<AppRelease>(*found) : std::nullopt;
     const auto offered = app ? Version::parse(app->version) : std::nullopt;
-    const bool newer = app && app->platform == config_.platform && current && offered && *offered > *current;
+    const bool newer = app && current && offered && *offered > *current;
     if (!newer) {
         // Nothing newer: an installer kept from before is this version's or older.
         remove_stale({});
@@ -230,7 +247,7 @@ void UpdateService::check_now() {
         file_.clear();
         return;
     }
-    const std::string name = file_name(app->version);
+    const std::string name = file_name(app->version, config_.platform);
     remove_stale(name);
     const fs::path target = updates_dir(config_.data_dir) / path_from_utf8(name);
     const RuntimeFile entry = app_download_entry(*app);

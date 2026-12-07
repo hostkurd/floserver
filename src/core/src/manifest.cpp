@@ -296,10 +296,35 @@ ManifestResult open_manifest(std::string_view manifest_bytes, std::string_view s
     }
     if (const auto app = doc.find("app"); app != doc.end()) {
         AppRelease release;
-        if (auto problem = read_app_release(*app, release)) {
+        auto problem = read_app_release(*app, release);
+        if (!problem && !release.platform.starts_with("windows-")) {
+            problem = "isn't for Windows (other platforms' packages are in \"apps\")";
+        }
+        if (problem) {
             result.warnings.push_back("the app entry " + *problem + " and was skipped");
         } else {
             m.app = std::move(release);
+        }
+    }
+    if (const auto apps = doc.find("apps"); apps != doc.end()) {
+        if (!apps->is_array()) {
+            result.warnings.emplace_back("the apps entry isn't a list and was skipped");
+        } else {
+            for (std::size_t i = 0; i < apps->size(); ++i) {
+                AppRelease release;
+                auto problem = read_app_release((*apps)[i], release);
+                if (!problem && release.platform.starts_with("windows-")) {
+                    problem = "is for Windows, whose installer is the list's \"app\"";
+                }
+                if (!problem && app_for(m, release.platform) != nullptr) {
+                    problem = "is a second one for " + release.platform;
+                }
+                if (problem) {
+                    result.warnings.push_back("apps entry " + std::to_string(i) + " " + *problem + " and was skipped");
+                    continue;
+                }
+                m.apps.push_back(std::move(release));
+            }
         }
     }
     result.key_id = key_id;
@@ -366,11 +391,15 @@ std::optional<std::string> read_app_release(const json& e, AppRelease& out) {
     if (urls == e.end() || !urls->is_array() || urls->empty() || urls->size() > kMaxUrls) {
         return "has no download URLs";
     }
+    // Windows: an installer and nothing else, which the window hands to
+    // Windows Installer. Elsewhere: the package install.sh unpacks.
+    const bool windows = out.platform.starts_with("windows-");
+    const std::string_view suffix = windows ? ".msi" : ".tar.gz";
     for (const json& u : *urls) {
-        // An installer and nothing else: the window hands it to Windows Installer.
         if (!u.is_string() || !is_plain_https_url(u.get_ref<const std::string&>()) ||
-            !u.get_ref<const std::string&>().ends_with(".msi")) {
-            return "has a URL that isn't a plain https address of an .msi";
+            !u.get_ref<const std::string&>().ends_with(suffix)) {
+            return windows ? "has a URL that isn't a plain https address of an .msi"
+                           : "has a URL that isn't a plain https address of a .tar.gz";
         }
         out.urls.emplace_back(u.get<std::string>());
     }
@@ -382,6 +411,21 @@ std::optional<std::string> read_app_release(const json& e, AppRelease& out) {
         out.notes_url = std::move(*notes);
     }
     return std::nullopt;
+}
+
+const AppRelease* app_for(const Manifest& manifest, std::string_view platform) {
+    if (platform.empty()) {
+        return nullptr;
+    }
+    if (manifest.app && manifest.app->platform == platform) {
+        return &*manifest.app;
+    }
+    for (const AppRelease& a : manifest.apps) {
+        if (a.platform == platform) {
+            return &a;
+        }
+    }
+    return nullptr;
 }
 
 RuntimeFile app_download_entry(const AppRelease& app) {

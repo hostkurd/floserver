@@ -819,6 +819,67 @@ jobs:
           listening=$(ss -ltnH "sport = :$port" 2>&1 || true)
           [ -z "$listening" ] || fail "port $port still open after the service stopped" "$listening"
 
+  # D36.13: the Linux package, built on Ubuntu 22.04 so it runs on 22.04
+  # and newer (glibc 2.35), with GCC 13 (FloServer needs C++20's
+  # clock_cast) and its C++ library linked in (22.04's is older).
+  linux-package:
+    name: Linux package (Ubuntu 22.04 build)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          .github/scripts/apt-install.sh --no-install-recommends ninja-build g++-13 libssl-dev libcurl4-openssl-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13
+          "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
+      - name: Build
+        run: cmake --build build --target floserver_cli floserverd floserver_shim
+      - name: Make the package
+        shell: bash
+        run: |
+          packaging/linux/make-tarball.sh build/bin dist
+          ls -l dist
+      # What it needs from the computer: glibc 2.35 at most, no C++ library.
+      - name: Check what the package needs
+        shell: bash
+        run: |
+          for p in build/bin/flo build/bin/floserverd build/bin/floserver-shim; do
+            glibc=$(objdump -T "$p" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "$p: $glibc"
+            [ "$(printf '%s\nGLIBC_2.35\n' "$glibc" | sort -V | tail -1)" = GLIBC_2.35 ] || { echo "::error title=Linux package::$p needs $glibc (2.35 at most)"; exit 1; }
+            if objdump -p "$p" | grep -E 'NEEDED +lib(stdc\+\+|gcc_s)'; then echo "::error title=Linux package::$p needs the system's C++ library"; exit 1; fi
+          done
+      - name: Install, update and remove it (Ubuntu 22.04)
+        run: .github/scripts/test-linux-package.sh dist/FloServer-*-linux-x64.tar.gz
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloServer-linux-x64-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+
+  # The same package on Ubuntu 24.04, FloServer's main Linux target.
+  linux-package-2404:
+    name: Linux package (Ubuntu 24.04)
+    needs: linux-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: FloServer-linux-x64-${{ github.sha }}
+          path: dist
+      - name: Check its SHA-256
+        run: cd dist && sha256sum -c ./*.sha256
+      - name: Install, update and remove it (Ubuntu 24.04)
+        run: .github/scripts/test-linux-package.sh dist/FloServer-*-linux-x64.tar.gz
+
   clang-tidy:
     name: clang-tidy
     runs-on: ubuntu-24.04

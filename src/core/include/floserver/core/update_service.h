@@ -1,14 +1,16 @@
 #pragma once
 
 // App updates (Q5, approved 5 Nov): the service's side. The signed runtime
-// list (manifest.h) may name the newest Windows app ("app"). Once a little
+// list (manifest.h) may name the newest Windows app ("app"), and the Linux
+// package (D36.13, in "apps"). Once a little
 // after the service starts, then every 24 hours, and whenever the window asks
 // (updates.check), the list is read again; when it offers a newer version
 // than this one (kVersion), its MSI is downloaded in the background to
 // <data folder>/updates/ by the runtimes' own downloader: a .part file while
 // it arrives, kept only at the list's exact size and SHA-256. The ready file
 // stays for the window's "Update now" (the window installs it, never the
-// service); any other file there is stale and goes.
+// service), or on Linux for `flo update`, which unpacks it and runs its
+// install.sh; any other file there is stale and goes.
 //
 // A cancelled download isn't started again by itself: only the next daily
 // check or updates.check starts it. A check that can't read the list keeps
@@ -35,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace floserver::core {
@@ -42,7 +45,7 @@ namespace floserver::core {
 struct UpdateServiceConfig {
     std::filesystem::path data_dir;
     std::string current_version;  // kVersion
-    std::string platform{kAppPlatform};
+    std::string platform{kAppPlatform};  // floserverd: this_app_platform()
     // Reads the signed list again (RuntimeService::fresh_list); nothing, with
     // `error`, when it can't be had.
     std::function<std::optional<Manifest>(std::string& error)> fetch_list;
@@ -78,18 +81,23 @@ public:
     //    "done"?,                        // bytes downloaded (downloading, ready)
     //    "file"?,                        // the checked MSI (ready)
     //    "last_checked"?: "2026-11-05T09:12:00Z",       // the last check that read the list
+    //    "checks": 3,                    // checks finished since the service started, whatever came of them
     //    "error"?}                       // failed: why, plain English
     [[nodiscard]] nlohmann::json status() const;
 
     // updates.check: a check now (and the download, when there's a newer
     // version). False with `error` when updates aren't available here.
-    bool check(std::string& error);
+    // `wait_for`, when given: the "checks" count once the check that answers
+    // this one has finished.
+    bool check(std::string& error, std::uint64_t* wait_for = nullptr);
 
     // updates.cancel: stops the download. False when none is running.
     bool cancel();
 
-    // The installer's name in the updates folder: FloServer-<version>-x64.msi.
-    [[nodiscard]] static std::string file_name(const std::string& version);
+    // The file's name in the updates folder: FloServer-<version>-x64.msi on
+    // Windows, FloServer-<version>-linux-x64.tar.gz on Linux.
+    [[nodiscard]] static std::string file_name(const std::string& version,
+                                               std::string_view platform = kAppPlatform);
 
 private:
     enum class State : std::uint8_t { Idle, Checking, Downloading, Ready, Failed };
@@ -110,6 +118,8 @@ private:
     std::uint64_t done_ = 0;
     std::filesystem::path file_;  // ready: the checked MSI
     std::optional<std::chrono::sys_seconds> last_checked_;
+    std::uint64_t checks_ = 0;  // finished, whatever came of them (flo update waits for the next)
+    bool running_ = false;      // a check is under way (between taking it up and counting it)
     std::string error_;
     bool check_wanted_ = false;
     bool stopping_ = false;

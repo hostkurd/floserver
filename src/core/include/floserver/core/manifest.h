@@ -73,17 +73,32 @@ struct RuntimeFile {
     std::vector<std::string> urls;  // https only, in the order to try
 };
 
-// The Windows app's installer: the MSI an update downloads and installs.
+// FloServer itself, as an update downloads it: the Windows MSI ("app"), or
+// the Linux package (D36.13, an entry of "apps"), a .tar.gz install.sh
+// unpacks into place.
 struct AppRelease {
     std::string version;            // "1.2.0": always three numbers
-    std::string platform;           // kAppPlatform
-    std::vector<std::string> urls;  // https only, each naming an .msi
+    std::string platform;           // kAppPlatform, kAppPlatformLinux
+    std::vector<std::string> urls;  // https only: each an .msi on Windows, a .tar.gz elsewhere
     std::uint64_t size = 0;
     Sha256Digest sha256{};
     std::string notes_url;  // what's new: https, or empty
 };
 
 inline constexpr std::string_view kAppPlatform = "windows-x86_64";
+inline constexpr std::string_view kAppPlatformLinux = "linux-x86_64";
+
+// The app platform this copy of FloServer updates from; empty where there's
+// no package to update from yet (macOS, Arm).
+[[nodiscard]] constexpr std::string_view this_app_platform() {
+#if defined(_WIN32) && !defined(_M_ARM64) && !defined(__aarch64__)
+    return kAppPlatform;
+#elif defined(__linux__) && defined(__x86_64__)
+    return kAppPlatformLinux;
+#else
+    return {};
+#endif
+}
 
 struct Manifest {
     std::int64_t sequence = 0;
@@ -91,7 +106,14 @@ struct Manifest {
     std::vector<RuntimeFile> runtimes;
     std::vector<ProjectTemplate> templates;  // "templates" (D9), in card order
     std::optional<AppRelease> app;           // "app", when the list has a usable one
+    // "apps" (D36.13): the other platforms' packages, at most one each. A
+    // separate key, so the Windows copies already out there, which read
+    // only "app" and ignore keys they don't know, are unaffected.
+    std::vector<AppRelease> apps;
 };
+
+// The newest FloServer the list offers for `platform`, or null.
+[[nodiscard]] const AppRelease* app_for(const Manifest& manifest, std::string_view platform);
 
 enum class ManifestError : std::uint8_t {
     None,
@@ -144,8 +166,9 @@ inline constexpr std::int64_t kMaxSequenceJump = 100'000;
 // lower-case host, no user info, fragment, quotes, spaces or NUL.
 [[nodiscard]] bool is_plain_https_url(std::string_view url);
 
-// The "app" entry, checked as open_manifest() checks it: why it can't be
-// used, or nothing (and `out` filled) when it can.
+// An "app" or "apps" entry, checked as open_manifest() checks it: why it
+// can't be used, or nothing (and `out` filled) when it can. A Windows
+// platform's URLs name an .msi, any other's a .tar.gz.
 [[nodiscard]] std::optional<std::string> read_app_release(const nlohmann::json& entry, AppRelease& out);
 
 // The installer as a file for download_file(): one file, not unpacked,

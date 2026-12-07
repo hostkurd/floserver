@@ -206,6 +206,18 @@ std::optional<std::vector<std::string>> list_paths(std::string_view manifest_jso
     if (const auto app = doc.find("app"); app != doc.end() && !app->is_null() && !add_cdn_urls(*app, cdn, out)) {
         return std::nullopt;
     }
+    // A saved list's "apps" keeps its packages too (an unreadable one keeps
+    // the whole list from deciding: nothing is offered for deletion).
+    if (const auto apps = doc.find("apps"); apps != doc.end()) {
+        if (!apps->is_array()) {
+            return std::nullopt;
+        }
+        for (const json& a : *apps) {
+            if (!add_cdn_urls(a, cdn, out)) {
+                return std::nullopt;
+            }
+        }
+    }
     return out;
 }
 
@@ -219,6 +231,12 @@ std::optional<std::vector<std::string>> list_paths(const LiveList& live, std::st
     if (live.app && !add_cdn_urls(live.app->urls, cdn, out)) {
         return std::nullopt;
     }
+    for (const core::AppRelease& a : live.apps) {
+        if (!add_cdn_urls(a.urls, cdn, out)) {
+            return std::nullopt;
+        }
+    }
+    (void)add_cdn_urls(live.app_urls, cdn, out);  // kept even when this build can't read the entry
     return out;
 }
 
@@ -362,7 +380,7 @@ std::vector<CleanupRow> plan_cleanup(const CleanupInput& input) {
         row.size = o.size;
         row.source = p.source;
         if (p.runtime == kAppFolder) {
-            row.title = "FloServer " + p.version;
+            row.title = "FloServer " + p.version + (p.platform == "linux-x64" ? " (Linux)" : "");
         } else if (p.source) {
             row.title = runtime_title(p.runtime, p.version, "") + " source";
         } else {
@@ -663,7 +681,13 @@ std::vector<CleanupVersion> group_versions(const CleanupInput& input, const std:
         }
         const CleanupRow& first = rows[files.front()];
         const CdnPath p = describe_cdn_path(first.path);
-        if (p.runtime == kAppFolder || !binaries) {
+        if (p.runtime == kAppFolder && files.size() > 1) {
+            PlatformSet both;  // the installer and the Linux package of one version
+            for (const std::size_t i : files) {
+                both.insert(describe_cdn_path(rows[i].path).platform);
+            }
+            v.title = "FloServer " + p.version + " (" + names_of(both, ", ") + ")";
+        } else if (p.runtime == kAppFolder || !binaries) {
             v.title = first.title;  // "FloServer 0.9.0", "MariaDB 11.4.13 source"
         } else {
             v.title = trimmed_title(p.runtime, p.version);

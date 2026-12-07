@@ -81,8 +81,24 @@ TEST_CASE("cleanup: list_paths takes every CDN address, and fails when an entry 
     live.app->urls = {"https://cdn.floserver.org/app/0.9.1/FloServer-0.9.1-x64.msi"};
     CHECK(list_paths(live, "https://cdn.floserver.org") ==
           std::vector<std::string>{kWin8513, "app/0.9.1/FloServer-0.9.1-x64.msi"});
+    live.apps.emplace_back();
+    live.apps.back().urls = {"https://cdn.floserver.org/app/0.9.1/FloServer-0.9.1-linux-x64.tar.gz"};
+    CHECK(list_paths(live, "https://cdn.floserver.org") ==
+          std::vector<std::string>{kWin8513, "app/0.9.1/FloServer-0.9.1-x64.msi",
+                                   "app/0.9.1/FloServer-0.9.1-linux-x64.tar.gz"});
+    live.app_urls = {"https://cdn.floserver.org/app/0.9.1/FloServer-0.9.1-macos-arm64.dmg"};
+    CHECK(list_paths(live, "https://cdn.floserver.org").value_or(std::vector<std::string>{}).back() ==
+          "app/0.9.1/FloServer-0.9.1-macos-arm64.dmg");
     live.app->urls = {"https://github.com/x.msi"};
     CHECK_FALSE(list_paths(live, "https://cdn.floserver.org"));
+
+    // A saved list's "apps" (D36.13) counts too.
+    const auto with_apps = list_paths(
+        R"({"runtimes":[],"apps":[{"urls":["https://cdn.floserver.org/app/0.9.1/FloServer-0.9.1-linux-x64.tar.gz"]}]})",
+        "https://cdn.floserver.org");
+    REQUIRE(with_apps);
+    CHECK(*with_apps == std::vector<std::string>{"app/0.9.1/FloServer-0.9.1-linux-x64.tar.gz"});
+    CHECK_FALSE(list_paths(R"({"runtimes":[],"apps":{}})", "https://cdn.floserver.org"));
 }
 
 TEST_CASE("cleanup: what's offered, ticked, waited on and kept (D37.1, D37.3)") {

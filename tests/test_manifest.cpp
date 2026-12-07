@@ -476,3 +476,97 @@ TEST_CASE("keys the app entry doesn't know yet are ignored") {
     CHECK(r.manifest->app.has_value());
     CHECK(r.warnings.empty());
 }
+
+namespace {
+
+nlohmann::json linux_app_entry() {
+    return {{"version", "1.3.0"},
+            {"platform", "linux-x86_64"},
+            {"urls", {"https://cdn.floserver.org/app/1.3.0/FloServer-1.3.0-linux-x64.tar.gz"}},
+            {"size", 20971520},
+            {"sha256", kHash}};
+}
+
+}  // namespace
+
+TEST_CASE("apps (D36.13): the Linux package, beside the Windows installer") {
+    nlohmann::json doc = good_doc();
+    doc["app"] = app_entry();
+    doc["apps"] = nlohmann::json::array({linux_app_entry()});  // {x} alone is x itself on some compilers
+    const auto r = open_signed(doc);
+    REQUIRE(r.manifest.has_value());
+    CHECK(r.warnings.empty());
+    REQUIRE(r.manifest->app.has_value());
+    REQUIRE(r.manifest->apps.size() == 1);
+    const AppRelease& package = r.manifest->apps.front();
+    CHECK(package.version == "1.3.0");
+    CHECK(package.platform == kAppPlatformLinux);
+    CHECK(package.size == 20971520);
+
+    // Each platform finds its own.
+    REQUIRE(app_for(*r.manifest, kAppPlatform) != nullptr);
+    CHECK(app_for(*r.manifest, kAppPlatform)->version == "1.2.0");
+    REQUIRE(app_for(*r.manifest, kAppPlatformLinux) != nullptr);
+    CHECK(app_for(*r.manifest, kAppPlatformLinux)->version == "1.3.0");
+    CHECK(app_for(*r.manifest, "macos-arm64") == nullptr);
+    CHECK(app_for(*r.manifest, "") == nullptr);
+
+    // "app" is Windows' only: a Linux package there is skipped.
+    nlohmann::json misplaced = good_doc();
+    misplaced["app"] = linux_app_entry();
+    const auto skipped = open_signed(misplaced);
+    REQUIRE(skipped.manifest.has_value());
+    CHECK_FALSE(skipped.manifest->app.has_value());
+    CHECK(skipped.warnings.size() == 1);
+
+    // Without the Windows one, the Linux one still reads.
+    doc.erase("app");
+    const auto only = open_signed(doc);
+    REQUIRE(only.manifest.has_value());
+    CHECK_FALSE(only.manifest->app.has_value());
+    CHECK(app_for(*only.manifest, kAppPlatformLinux) != nullptr);
+    CHECK(app_for(*only.manifest, kAppPlatform) == nullptr);
+}
+
+TEST_CASE("apps: a bad entry is skipped with a warning, the rest of the list still opens") {
+    const auto open_with = [](const nlohmann::json& apps) {
+        nlohmann::json doc = good_doc();
+        doc["apps"] = apps;
+        return open_signed(doc);
+    };
+    const auto changed = [](const char* key, const nlohmann::json& value) {
+        nlohmann::json e = linux_app_entry();
+        e[key] = value;
+        return e;
+    };
+    const std::vector<nlohmann::json> bad = {
+        changed("urls", {"https://cdn.floserver.org/app/1.3.0/FloServer-1.3.0-x64.msi"}),  // a .tar.gz only
+        changed("urls", {"https://cdn.floserver.org/app/1.3.0/FloServer-1.3.0-linux-x64.tar.xz"}),
+        changed("urls", {"http://cdn.floserver.org/app/1.3.0/FloServer-1.3.0-linux-x64.tar.gz"}),
+        changed("version", "1.3"),
+        changed("platform", "windows-x86_64"),  // Windows' installer is "app" only
+        "1.3.0",
+    };
+    for (const nlohmann::json& e : bad) {
+        CAPTURE(e.dump());
+        const auto r = open_with(nlohmann::json::array({e}));
+        REQUIRE(r.manifest.has_value());
+        CHECK(r.manifest->apps.empty());
+        REQUIRE(r.warnings.size() == 1);
+        CHECK(r.warnings.front().starts_with("apps entry 0 "));
+        CHECK(r.manifest->runtimes.size() == 4);
+    }
+    // A second one for the same platform: the first is used.
+    nlohmann::json second = linux_app_entry();
+    second["version"] = "1.4.0";
+    const auto twice = open_with({linux_app_entry(), second});
+    REQUIRE(twice.manifest.has_value());
+    REQUIRE(twice.manifest->apps.size() == 1);
+    CHECK(twice.manifest->apps.front().version == "1.3.0");
+    CHECK(twice.warnings.size() == 1);
+    // Not a list at all.
+    const auto odd = open_with(linux_app_entry());
+    REQUIRE(odd.manifest.has_value());
+    CHECK(odd.manifest->apps.empty());
+    CHECK(odd.warnings.size() == 1);
+}
