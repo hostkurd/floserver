@@ -14,8 +14,8 @@ set -eu
 [ $# -eq 2 ] || { echo "Usage: $0 <build>/bin <output folder>" >&2; exit 2; }
 bin=$1
 out=$2
-here=$(cd -- "$(dirname -- "$0")" && pwd -P)
-repo=$(cd -- "$here/../.." && pwd -P)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(CDPATH='' cd -- "$here/../.." && pwd -P)
 
 for program in flo floserverd floserver-shim; do
     [ -x "$bin/$program" ] || { echo "$bin/$program is missing" >&2; exit 1; }
@@ -38,6 +38,7 @@ cp -- "$here/README.md" "$top/README.md"
 cp -- "$repo/LICENSE.txt" "$top/LICENSE.txt"
 printf '%s\n' "$version" > "$top/VERSION"
 chmod 644 "$top/README.md" "$top/LICENSE.txt" "$top/VERSION"
+chmod 755 "$top" "$top/bin"  # whatever the umask: the same bytes
 
 mkdir -p -- "$out"
 name=FloServer-$version-linux-x64.tar.gz

@@ -22,8 +22,8 @@ namespace floserver::core {
 // copy (a build folder, a hand-copied one).
 [[nodiscard]] std::optional<std::filesystem::path> package_app_folder(const std::filesystem::path& program);
 
-// The package `archive` unpacked to <app>/.unpacked-<version> (anything left
-// there from before goes first): every byte checked against `sha256`, and
+// The package `archive` unpacked to a folder of its own,
+// <app>/.unpacked-<version>-<random>: every byte checked against `sha256`, and
 // only when it holds that version's VERSION, install.sh and bin/flo,
 // bin/floserverd and bin/floserver-shim. The folder, or nothing with `error`.
 [[nodiscard]] std::optional<std::filesystem::path> unpack_package(const std::filesystem::path& archive,

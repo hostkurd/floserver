@@ -296,7 +296,11 @@ ManifestResult open_manifest(std::string_view manifest_bytes, std::string_view s
     }
     if (const auto app = doc.find("app"); app != doc.end()) {
         AppRelease release;
-        if (auto problem = read_app_release(*app, release)) {
+        auto problem = read_app_release(*app, release);
+        if (!problem && !release.platform.starts_with("windows-")) {
+            problem = "isn't for Windows (other platforms' packages are in \"apps\")";
+        }
+        if (problem) {
             result.warnings.push_back("the app entry " + *problem + " and was skipped");
         } else {
             m.app = std::move(release);

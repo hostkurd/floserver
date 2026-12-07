@@ -396,6 +396,7 @@ TEST_CASE("the Linux package (D36.13) becomes an entry of \"apps\", beside the i
 
     o.accepted.insert(tgz);
     o.app_notes_url = "https://floserver.org/news/1.2.0";
+    o.linux_app_notes_url = "https://floserver.org/news/1.2.0-linux";
     r = build_manifest(report.dump(), o);
     REQUIRE_MESSAGE(r.manifest_json, (r.errors.empty() ? "" : r.errors.front()));
     CHECK(r.app_version == "1.2.0");
@@ -408,13 +409,17 @@ TEST_CASE("the Linux package (D36.13) becomes an entry of \"apps\", beside the i
                                  {"urls", {"https://cdn.floserver.org/" + tgz}},
                                  {"size", 20971520},
                                  {"sha256", std::string(64, 'd')},
-                                 {"notes_url", "https://floserver.org/news/1.2.0"}});
+                                 {"notes_url", "https://floserver.org/news/1.2.0-linux"}});
+    CHECK(doc["app"]["notes_url"] == "https://floserver.org/news/1.2.0");
 
     // The package alone, and its notes.
     auto alone = real_report();
     alone["files"].push_back({{"path", tgz}, {"size", 10}, {"sha256", std::string(64, 'a')}, {"result", "ok"}});
     auto with_notes = options();
+    with_notes.linux_app_notes_url = "https://floserver.org/news/1.2.0";
     with_notes.app_notes_url = "https://floserver.org/news/1.2.0";
+    CHECK(has_error_with(build_manifest(alone.dump(), with_notes), "--app-notes: the report has no FloServer installer"));
+    with_notes.app_notes_url.clear();
     r = build_manifest(alone.dump(), with_notes);
     REQUIRE_MESSAGE(r.manifest_json, (r.errors.empty() ? "" : r.errors.front()));
     CHECK_FALSE(json::parse(*r.manifest_json).contains("app"));

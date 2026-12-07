@@ -2,10 +2,12 @@
 // For HostKurd's release process, not shipped to users.
 //
 //   floserver-manifest build  <report.json> --sequence N [--days D] [--accept PATH]... [--out FILE] [--templates FILE]
-//                             [--app-notes URL]
+//                             [--app-notes URL] [--linux-app-notes URL]
 //     (the CDN address comes from the report: the one the files were checked on;
 //      FloServer's installer, app/<x.y.z>/FloServer-<x.y.z>-x64.msi, becomes the
-//      list's "app", --app-notes its What's new page)
+//      list's "app", --app-notes its What's new page; the Linux package,
+//      app/<x.y.z>/FloServer-<x.y.z>-linux-x64.tar.gz, an entry of "apps",
+//      --linux-app-notes its page)
 //   floserver-manifest keygen <secret-key-file> <key-id>
 //   floserver-manifest sign   <manifest.json> <secret-key-file>
 //   floserver-manifest verify <manifest.json> [<public-key-base64> <key-id>]
@@ -309,6 +311,8 @@ int build(const std::vector<std::string>& args) {
             options.accepted.insert(args[++i]);
         } else if (a == "--app-notes" && has_value) {
             options.app_notes_url = args[++i];
+        } else if (a == "--linux-app-notes" && has_value) {
+            options.linux_app_notes_url = args[++i];
         } else if (a == "--out" && has_value) {
             out = args[++i];
         } else if (a == "--templates" && has_value) {
@@ -379,7 +383,7 @@ int run(const std::vector<std::string>& args) {
     }
     std::cerr << "Usage:\n"
               << "  floserver-manifest build  <report.json> --sequence N [--days D] [--accept PATH]... [--out FILE] [--templates FILE]\n"
-              << "                            [--app-notes URL]\n"
+              << "                            [--app-notes URL] [--linux-app-notes URL]\n"
               << "  floserver-manifest keygen <secret-key-file> <key-id>\n"
               << "  floserver-manifest sign   <manifest.json> <secret-key-file>\n"
               << "  floserver-manifest verify <manifest.json> [<public-key-base64> <key-id>]\n";

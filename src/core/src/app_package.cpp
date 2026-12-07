@@ -6,6 +6,7 @@
 #include "floserver/core/version.h"
 
 #include <array>
+#include <random>
 #include <string_view>
 #include <system_error>
 
@@ -33,7 +34,9 @@ std::optional<fs::path> unpack_package(const fs::path& archive, const Sha256Dige
         error = "\"" + version + "\" isn't a FloServer version";
         return std::nullopt;
     }
-    fs::path target = app / path_from_utf8(".unpacked-" + version);
+    // A name of its own, so two updates at once don't share a folder.
+    std::random_device random;
+    fs::path target = app / path_from_utf8(".unpacked-" + version + "-" + std::to_string(random()));
     std::error_code ec;
     fs::remove_all(target, ec);
     if (ec) {

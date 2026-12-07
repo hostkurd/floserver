@@ -1360,12 +1360,32 @@ int update(const std::vector<std::string>& args) {
     std::cout << "Updates come with FloServer's macOS app.\n";
     return 0;
 #else
+    // FloServer is the user's own: a root flo would start a root service
+    // from the user's files and write root-owned files into their folder.
+    if (geteuid() == 0) {
+        std::cerr << "Run flo update as your own user, not root: FloServer lives in your home folder.\n";
+        return 1;
+    }
     const auto self = core::sibling_program("flo");
     const auto app = self ? core::package_app_folder(*self) : std::nullopt;
     if (!app && !only_check) {
         std::cerr << "This flo isn't from FloServer's Linux package (it runs from "
                   << (self ? shown(self->parent_path()) : std::string("an unknown folder"))
                   << "), so it can't update itself. flo update --check says whether there's a newer FloServer.\n";
+        return 1;
+    }
+    const auto data = core::data_dir();
+    if (!data) {
+        std::cerr << "FloServer can't find its folder (HOME).\n";
+        return 1;
+    }
+    // install.sh finds the data folder as FloServer does (XDG_DATA_HOME,
+    // FLOSERVER_DATA_DIR): it must be the one this flo is installed in.
+    std::error_code ec;
+    if (app && fs::weakly_canonical(app->parent_path(), ec) != fs::weakly_canonical(*data, ec)) {
+        std::cerr << "This flo is installed in " << shown(app->parent_path()) << ", but FloServer's folder is "
+                  << shown(*data) << " here (XDG_DATA_HOME or FLOSERVER_DATA_DIR differs from when it was "
+                  << "installed). Update from a terminal where they match.\n";
         return 1;
     }
     auto client = connect_or_start(std::chrono::seconds(15));
@@ -1377,16 +1397,29 @@ int update(const std::vector<std::string>& args) {
         return print_refusal(started);
     }
     (void)std::signal(SIGINT, on_interrupt);
-    bool cancel_sent = false;
     std::size_t last_width = 0;
+    const auto clear_line = [&] {
+        if (last_width > 0) {
+            std::cout << "\r" << std::string(last_width, ' ') << "\r" << std::flush;
+            last_width = 0;
+        }
+    };
     nlohmann::json st;
     // The check runs in the service: done once its count of finished checks
-    // has moved on from the one updates.check answered with.
-    const auto before = started->result.value("checks", std::uint64_t{0});
+    // reaches the one updates.check named.
+    const auto wait_for =
+        started->result.value("wait_for", started->result.value("checks", std::uint64_t{0}) + 1);
+    bool cancelling = false;  // Ctrl+C during the download: cancelled, waiting for it to end
     for (;;) {
-        if (g_interrupted != 0 && !cancel_sent) {
-            (void)client->call("updates.cancel");
-            cancel_sent = true;
+        if (g_interrupted != 0 && !cancelling) {
+            const auto cancel = client->call("updates.cancel");
+            if (!(cancel && cancel->ok && cancel->result.value("cancelled", false))) {
+                // Nothing downloading yet: the service finishes its check on its own.
+                clear_line();
+                std::cout << "Stopped waiting; nothing was installed.\n";
+                return 130;
+            }
+            cancelling = true;
         }
         const auto reply = client->call("updates.status");
         if (!reply || !reply->ok || !reply->result.is_object()) {
@@ -1395,7 +1428,10 @@ int update(const std::vector<std::string>& args) {
         }
         st = reply->result;
         const std::string state = st.value("state", std::string());
-        const bool finished = st.value("checks", std::uint64_t{0}) > before;
+        const bool finished = st.value("checks", std::uint64_t{0}) >= wait_for;
+        if (only_check && state == "downloading" && !cancelling) {
+            break;  // the answer is known: there's a newer one
+        }
         std::string line;
         if (state == "downloading") {
             const auto done = st.value("done", std::uint64_t{0});
@@ -1408,21 +1444,19 @@ int update(const std::vector<std::string>& args) {
         } else if (!finished) {
             line = "Checking for a newer FloServer...";
         }
-        if (!line.empty()) {
-            std::cout << "\r" << line << std::string(last_width > line.size() ? last_width - line.size() : 0, ' ')
-                      << std::flush;
-            last_width = line.size();
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            continue;
+        if (line.empty()) {
+            clear_line();
+            break;
         }
-        if (last_width > 0) {
-            std::cout << "\r" << std::string(last_width, ' ') << "\r";
-        }
-        break;
+        std::cout << "\r" << line << std::string(last_width > line.size() ? last_width - line.size() : 0, ' ')
+                  << std::flush;
+        last_width = line.size();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
+    clear_line();
     const std::string state = st.value("state", std::string());
     const std::string current = st.value("current", std::string(core::kVersion));
-    if (cancel_sent) {
+    if (cancelling) {
         std::cout << "Update cancelled.\n";
         return 130;
     }
@@ -1430,19 +1464,26 @@ int update(const std::vector<std::string>& args) {
         std::cerr << "Can't update: " << st.value("error", std::string("the check failed")) << "\n";
         return 1;
     }
-    if (state != "ready") {
+    if (state != "ready" && state != "downloading") {
         std::cout << "FloServer " << current << " is the newest.\n";
         return 0;
     }
     const std::string version = st.value("version", std::string());
+    // x.y.z only (it names a file and a folder below), and newer than this one.
+    const auto parsed = core::Version::parse(version);
+    const auto mine = core::Version::parse(core::kVersion);
+    if (!parsed || parsed->parts().size() != 3 || parsed->to_string() != version || !mine || !(*parsed > *mine)) {
+        std::cerr << "Can't update: the service didn't name a newer FloServer.\n";
+        return 1;
+    }
     if (only_check) {
-        std::cout << "FloServer " << version << " is ready to install (you have " << current
-                  << "). flo update installs it.\n";
+        std::cout << "FloServer " << version << " is available (you have " << current << "). "
+                  << (state == "ready" ? "flo update installs it.\n"
+                                       : "It's downloading in the background; flo update installs it.\n");
         return 0;
     }
     const auto sha = core::from_hex(st.value("sha256", std::string()));
-    const auto data = core::data_dir();
-    if (!sha || sha->size() != 32 || !data) {
+    if (!sha || sha->size() != 32) {
         std::cerr << "Can't update: the service didn't say which file it downloaded.\n";
         return 1;
     }
@@ -1460,7 +1501,6 @@ int update(const std::vector<std::string>& args) {
     }
     client.reset();  // install.sh stops the service: nothing should hold it
     const auto code = run_here("/bin/sh", {core::path_to_utf8(*unpacked / "install.sh"), "--update"});
-    std::error_code ec;
     fs::remove_all(*unpacked, ec);
     if (!code || *code != 0) {
         std::cerr << "The update didn't finish (see above).\n";

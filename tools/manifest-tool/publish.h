@@ -47,6 +47,9 @@ struct LiveList {
     std::string templates_json;  // the live "templates", compact JSON
     std::optional<core::AppRelease> app;  // the live "app"
     std::vector<core::AppRelease> apps;   // the live "apps" (the Linux package)
+    // Every address in the live "apps", read or not (a later platform's
+    // package this Publisher skips): Clean up keeps them all.
+    std::vector<std::string> app_urls;
 };
 
 struct LiveResult {

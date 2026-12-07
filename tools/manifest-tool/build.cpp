@@ -470,6 +470,9 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
     if (!options.app_notes_url.empty() && !is_plain_https_url(options.app_notes_url)) {
         fail("--app-notes must be a plain https address");
     }
+    if (!options.linux_app_notes_url.empty() && !is_plain_https_url(options.linux_app_notes_url)) {
+        fail("--linux-app-notes must be a plain https address");
+    }
 
     for (const json& f : report["files"]) {
         if (!f.is_object() || !f.contains("path") || !f["path"].is_string()) {
@@ -519,8 +522,9 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
             entry["urls"] = nlohmann::ordered_json::array({join({cdn, "/", path})});
             entry["size"] = f["size"].get<std::uint64_t>();
             entry["sha256"] = lower_sha;
-            if (!options.app_notes_url.empty()) {
-                entry["notes_url"] = options.app_notes_url;
+            const std::string& notes = is_linux ? options.linux_app_notes_url : options.app_notes_url;
+            if (!notes.empty()) {
+                entry["notes_url"] = notes;
             }
             (is_linux ? result.linux_app_version : result.app_version) = kind.parts.version;
             continue;
@@ -603,9 +607,12 @@ BuildResult build_manifest(std::string_view report_json, const BuildOptions& opt
     if (runtimes.empty()) {
         fail("the report has no runtimes to list");
     }
-    if (!options.app_notes_url.empty() && app.is_null() && linux_app.is_null()) {
-        fail("--app-notes: the report has no FloServer installer (app/<version>/FloServer-<version>-x64.msi) "
-             "or Linux package (app/<version>/FloServer-<version>-linux-x64.tar.gz)");
+    if (!options.app_notes_url.empty() && app.is_null()) {
+        fail("--app-notes: the report has no FloServer installer (app/<version>/FloServer-<version>-x64.msi)");
+    }
+    if (!options.linux_app_notes_url.empty() && linux_app.is_null()) {
+        fail("--linux-app-notes: the report has no FloServer Linux package "
+             "(app/<version>/FloServer-<version>-linux-x64.tar.gz)");
     }
 
     // Templates: read by the app's own rules, and every runtime they need listed.

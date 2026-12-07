@@ -916,8 +916,10 @@ TEST_CASE("publisher: the Linux package (D36.13) goes beside the installer and i
 
     std::vector<PublishFile> files = cdn.files;
     CheckContext ctx{cdn.http, kTestCdn};
+    // Each keeps its own notes: the installer has a page, the package none.
     for (const std::string& path : {msi, tgz}) {
-        const AddResult added = new_file(path + " https://floserver.org/news/1.2.0", kTestCdn, files);
+        const AddResult added =
+            new_file(path == msi ? path + " https://floserver.org/news/1.2.0" : path, kTestCdn, files);
         REQUIRE_MESSAGE(added.file, added.error);
         PublishFile f = *added.file;
         check_file(ctx, f);
@@ -939,7 +941,8 @@ TEST_CASE("publisher: the Linux package (D36.13) goes beside the installer and i
     CHECK(doc["app"]["platform"] == "windows-x86_64");
     REQUIRE(doc["apps"].size() == 1);
     CHECK(doc["apps"][0]["urls"] == nlohmann::json::array({kTestCdn + "/" + tgz}));
-    CHECK(doc["apps"][0]["notes_url"] == "https://floserver.org/news/1.2.0");
+    CHECK(doc["app"]["notes_url"] == "https://floserver.org/news/1.2.0");
+    CHECK_FALSE(doc["apps"][0].contains("notes_url"));
 
     cdn.http.serve(kTestCdn + "/manifest.json", {200, *built.manifest_json});
     cdn.http.serve(kTestCdn + "/manifest.json.sig", {200, cdn.key.sign(*built.manifest_json, "test-key")});

@@ -277,6 +277,17 @@ LiveResult fetch_live_list(HttpTransport& http, std::string_view cdn,
     live.templates_json = doc.is_object() && doc.contains("templates") ? doc["templates"].dump() : "[]";
     live.app = opened.manifest->app;
     live.apps = opened.manifest->apps;
+    if (doc.is_object() && doc.contains("apps") && doc["apps"].is_array()) {
+        for (const auto& entry : doc["apps"]) {
+            if (entry.is_object() && entry.contains("urls") && entry["urls"].is_array()) {
+                for (const auto& u : entry["urls"]) {
+                    if (u.is_string()) {
+                        live.app_urls.push_back(u.get<std::string>());
+                    }
+                }
+            }
+        }
+    }
     result.list = std::move(live);
     return result;
 }
@@ -1000,8 +1011,8 @@ BuiltList build_next_list(std::string_view cdn, const std::vector<PublishFile>& 
 
     nlohmann::ordered_json list = nlohmann::ordered_json::array();
     for (const PublishFile& f : files) {
-        if (describe_cdn_path(f.path).runtime == kAppFolder) {
-            options.app_notes_url = f.notes_url;
+        if (const CdnPath p = describe_cdn_path(f.path); p.runtime == kAppFolder) {
+            (p.platform == "linux-x64" ? options.linux_app_notes_url : options.app_notes_url) = f.notes_url;
         }
         std::string result;
         if (f.state == CheckState::Ok) {

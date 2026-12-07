@@ -236,6 +236,7 @@ std::optional<std::vector<std::string>> list_paths(const LiveList& live, std::st
             return std::nullopt;
         }
     }
+    (void)add_cdn_urls(live.app_urls, cdn, out);  // kept even when this build can't read the entry
     return out;
 }
 

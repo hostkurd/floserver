@@ -87,7 +87,9 @@ public:
 
     // updates.check: a check now (and the download, when there's a newer
     // version). False with `error` when updates aren't available here.
-    bool check(std::string& error);
+    // `wait_for`, when given: the "checks" count once the check that answers
+    // this one has finished.
+    bool check(std::string& error, std::uint64_t* wait_for = nullptr);
 
     // updates.cancel: stops the download. False when none is running.
     bool cancel();
@@ -117,6 +119,7 @@ private:
     std::filesystem::path file_;  // ready: the checked MSI
     std::optional<std::chrono::sys_seconds> last_checked_;
     std::uint64_t checks_ = 0;  // finished, whatever came of them (flo update waits for the next)
+    bool running_ = false;      // a check is under way (between taking it up and counting it)
     std::string error_;
     bool check_wanted_ = false;
     bool stopping_ = false;

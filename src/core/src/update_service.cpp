@@ -90,7 +90,7 @@ void UpdateService::stop() {
     wake_.notify_all();
 }
 
-bool UpdateService::check(std::string& error) {
+bool UpdateService::check(std::string& error, std::uint64_t* wait_for) {
     if (!transport_ || !config_.fetch_list) {
         error = "updates aren't available on this platform yet";
         return false;
@@ -102,8 +102,13 @@ bool UpdateService::check(std::string& error) {
             return false;
         }
         // One already on its way answers this one too.
-        if (state_ != State::Checking && state_ != State::Downloading) {
+        const bool answered = running_ && (state_ == State::Checking || state_ == State::Downloading);
+        if (!answered) {
             check_wanted_ = true;
+        }
+        if (wait_for != nullptr) {
+            // The one under way is counted first; then the one asked for.
+            *wait_for = checks_ + (running_ ? 1 : 0) + (answered ? 0 : 1);
         }
     }
     wake_.notify_all();
@@ -161,6 +166,7 @@ void UpdateService::run() {
         }
         // Asked or due: the next daily check counts from this one.
         check_wanted_ = false;
+        running_ = true;
         next = std::chrono::steady_clock::now() + config_.every;
         lock.unlock();
         try {
@@ -172,6 +178,7 @@ void UpdateService::run() {
         }
         lock.lock();
         ++checks_;
+        running_ = false;
     }
 }
 

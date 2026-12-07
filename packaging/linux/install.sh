@@ -64,9 +64,20 @@ if [ -z "$data" ]; then
         *) data=$HOME/.local/share/floserver ;;
     esac
 fi
-data=${data%/}
+# What it really is (links, //, . and .. resolved), so the checks below
+# compare like with like: never /, the home folder or a folder above it.
+if [ -d "$data" ]; then
+    data=$(CDPATH='' cd -P -- "$data" && pwd -P) || fail "can't open the data folder $data"
+fi
+data=$(printf '%s\n' "$data" | sed 's#//*#/#g; s#/$##')
+home_real=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P) || home_real=$HOME
 case "$data" in
-    ''|/|"$HOME"|"${HOME%/}") fail "FloServer's data folder can't be $data" ;;
+    ''|/*/..|/*/../*|/*/.|/*/./*) fail "FloServer's data folder can't be $data" ;;
+    /*) ;;
+    *) fail "FloServer's data folder can't be $data" ;;
+esac
+case "$home_real/" in
+    "$data"/*) fail "FloServer's data folder can't be $data: it holds your home folder" ;;
 esac
 app=$data/app
 bin_dir=$HOME/.local/bin
@@ -103,8 +114,27 @@ systemd_unit_active() {
     command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet floserver.service 2>/dev/null
 }
 
+# Only a folder FloServer made is deleted by --purge: it has FloServer's
+# own folders in it.
+is_floserver_data() {
+    [ -d "$data/app" ] || [ -d "$data/state" ] || [ -d "$data/runtimes" ]
+}
+
 uninstall() {
     old=$(current_version)
+    if [ -z "$old" ]; then
+        # No readable current link: any installed version's flo still turns
+        # off what it set up.
+        for dir in "$app"/*; do
+            name=${dir##*/}
+            if is_version "$name" && [ -x "$dir/bin/flo" ]; then old=$name; fi
+        done
+    fi
+    purge_ok=no
+    if [ "$purge" = yes ] && is_floserver_data; then purge_ok=yes; fi
+    if [ "$purge" = yes ] && [ "$purge_ok" = no ] && [ -e "$data" ]; then
+        fail "$data doesn't look like FloServer's data folder, so --purge leaves it alone"
+    fi
     if [ -n "$old" ]; then
         flo=$app/$old/bin/flo
         "$flo" service stop >/dev/null 2>&1 || true
@@ -119,7 +149,7 @@ uninstall() {
         rm -f -- "$link"
     fi
     rm -rf -- "$app"
-    if [ "$purge" = yes ]; then
+    if [ "$purge_ok" = yes ]; then
         rm -rf -- "$data"
         say "FloServer and its data folder ($data) are removed. Your project folders are untouched."
     else
@@ -134,7 +164,7 @@ if [ "$mode" = uninstall ]; then
 fi
 
 # What's being installed: this folder.
-src=$(cd -- "$(dirname -- "$0")" && pwd -P)
+src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 [ -f "$src/VERSION" ] || fail "VERSION is missing next to install.sh"
 version=$(tr -d ' \n\r' < "$src/VERSION")
 is_version "$version" || fail "VERSION doesn't hold a FloServer version"
@@ -156,20 +186,53 @@ old=$(current_version)
 if [ "$src" = "$app/$version" ]; then
     fail "run the install.sh of a new FloServer, not the installed one's"
 fi
+if [ "$mode" = update ] && [ -z "$old" ]; then
+    # flo update runs this for an installed FloServer: none here means the
+    # data folder isn't the one it was installed in (XDG_DATA_HOME changed).
+    fail "there's no FloServer installed in $app to update"
+fi
+
+# Whatever happens from here, FloServer isn't left half-done: an
+# interruption or a failure removes the copy being made and, when the old
+# version was stopped but not yet replaced, starts it again.
+staging=$app/.incoming-$version-$$
+aside=
+stopped=no
+switched=no
+restarted=no
+finish() {
+    code=$?
+    trap - EXIT INT TERM HUP
+    rm -rf -- "$staging"
+    if [ -n "$aside" ] && [ -e "$aside" ]; then
+        if [ ! -e "$app/$version" ]; then mv -- "$aside" "$app/$version"; else rm -rf -- "$aside"; fi
+    fi
+    if [ "$stopped" = yes ] && [ "$restarted" = no ]; then
+        if [ "$switched" = yes ]; then
+            "$app/current/bin/flo" service start >/dev/null 2>&1 || true
+        else
+            "$app/$old/bin/flo" service start >/dev/null 2>&1 || true
+        fi
+    fi
+    exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
 
 # 1. The new version, copied beside the others while the old one still runs.
 mkdir -p -- "$app"
-staging=$app/.incoming-$version-$$
-trap 'rm -rf -- "$staging"' EXIT
 rm -rf -- "$staging"
 mkdir -- "$staging"
 cp -R -- "$src/bin" "$staging/bin"
 cp -- "$src/install.sh" "$src/VERSION" "$staging/"
-for extra in LICENSE README.md; do
+for extra in LICENSE.txt README.md; do
     if [ -f "$src/$extra" ]; then cp -- "$src/$extra" "$staging/"; fi
 done
 chmod 755 "$staging/install.sh" "$staging/bin/flo" "$staging/bin/floserverd" "$staging/bin/floserver-shim"
-[ "$("$staging/bin/flo" version 2>/dev/null)" = "FloServer $version" ] || fail "the copy in $staging doesn't run"
+if [ "$("$staging/bin/flo" version 2>/dev/null)" != "FloServer $version" ] ||
+    [ "$("$staging/bin/floserverd" --version 2>/dev/null)" != "floserverd $version" ]; then
+    fail "the copy in $staging doesn't run"
+fi
 
 # 2. The running FloServer stops, so nothing runs from a folder that changes.
 was_running=no
@@ -178,33 +241,35 @@ if [ -n "$old" ] && "$app/$old/bin/flo" status >/dev/null 2>&1; then
     was_running=yes
     if systemd_unit_active; then via_systemd=yes; fi
     if [ "$old" = "$version" ]; then say "Stopping FloServer to install it again..."; else say "Stopping FloServer $old..."; fi
+    stopped=yes  # before it's asked: an interruption during the stop starts it again
     "$app/$old/bin/flo" service stop >/dev/null || fail "FloServer $old didn't stop, so nothing was changed"
 fi
 
 # 3. Into place, then <data>/app/current switched in one step (a rename).
+#    Not interrupted half-way.
+trap '' INT TERM HUP
 if [ -e "$app/$version" ]; then
     aside=$app/.replaced-$version-$$
     mv -- "$app/$version" "$aside"
-    mv -- "$staging" "$app/$version"
-    rm -rf -- "$aside"
-else
-    mv -- "$staging" "$app/$version"
 fi
-trap - EXIT
+mv -- "$staging" "$app/$version"
 ln -s -- "$version" "$app/.current-$$"
 mv -T -- "$app/.current-$$" "$app/current"
+switched=yes
+if [ -n "$aside" ]; then rm -rf -- "$aside"; fi
+aside=
+trap 'exit 130' INT TERM HUP
 flo=$app/current/bin/flo
 
 # 4. flo on the PATH.
-mkdir -p -- "$bin_dir"
 if [ -e "$link" ] || [ -L "$link" ]; then
     if link_is_ours; then
-        ln -sfn -- "$flo" "$link"
+        ln -sfn -- "$flo" "$link" || say "Note: $link couldn't be updated. FloServer's flo is $flo."
     else
         say "Note: $link is someone else's, so it was left alone. FloServer's flo is $flo."
     fi
-else
-    ln -s -- "$flo" "$link"
+elif ! { mkdir -p -- "$bin_dir" && ln -s -- "$flo" "$link"; }; then
+    say "Note: $link couldn't be made. FloServer's flo is $flo."
 fi
 
 # 5. Shims and autostart: set up on a first install; an update refreshes the
@@ -221,6 +286,7 @@ else
 fi
 
 # 6. Running again (a first install starts it).
+restarted=yes
 if [ -z "$old" ] || [ "$was_running" = yes ]; then
     if [ "$via_systemd" = yes ] && systemctl --user start floserver.service 2>/dev/null; then
         :
@@ -229,12 +295,24 @@ if [ -z "$old" ] || [ "$was_running" = yes ]; then
     fi
 fi
 
-# 7. The previous version stays; older ones go.
-for dir in "$app"/*; do
+# 7. The previous version stays (installing the same version again: the
+#    newest other one); older ones go, and copies an interrupted run left.
+keep=$old
+if [ "$keep" = "$version" ] || [ -z "$keep" ]; then
+    keep=$(for dir in "$app"/*; do
+        name=${dir##*/}
+        if is_version "$name" && [ "$name" != "$version" ] && [ ! -L "$dir" ]; then printf '%s\n' "$name"; fi
+    done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+fi
+for dir in "$app"/* "$app"/.incoming-* "$app"/.replaced-* "$app"/.current-*; do
+    [ -e "$dir" ] || [ -L "$dir" ] || continue
     name=${dir##*/}
-    if is_version "$name" && [ "$name" != "$version" ] && [ "$name" != "$old" ] && [ ! -L "$dir" ]; then
-        rm -rf -- "$dir"
-    fi
+    case "$name" in
+        .incoming-*|.replaced-*|.current-*) rm -rf -- "$dir" ;;
+        *) if is_version "$name" && [ "$name" != "$version" ] && [ "$name" != "$keep" ] && [ ! -L "$dir" ]; then
+               rm -rf -- "$dir"
+           fi ;;
+    esac
 done
 
 if [ -z "$old" ]; then

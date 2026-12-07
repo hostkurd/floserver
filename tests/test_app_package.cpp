@@ -95,14 +95,18 @@ TEST_CASE("package: a downloaded package is unpacked only as the list has it") {
 
     SUBCASE("unpacked beside the versions, its top folder dropped") {
         const fs::path package = make_package(work, "1.3.0", "1.3.0");
-        write_file(app / ".unpacked-1.3.0" / "stale", "left from before");
         const auto out = unpack_package(package, digest_of(package), "1.3.0", app, error);
         INFO(error);
         REQUIRE(out.has_value());
-        CHECK(*out == app / ".unpacked-1.3.0");
+        CHECK(out->parent_path() == app);
+        CHECK(out->filename().string().starts_with(".unpacked-1.3.0-"));
         CHECK(read_file(*out / "bin" / "floserverd") == "floserverd");
         CHECK(fs::exists(*out / "install.sh"));
-        CHECK_FALSE(fs::exists(*out / "stale"));
+        // A second one at the same time gets a folder of its own.
+        const auto second = unpack_package(package, digest_of(package), "1.3.0", app, error);
+        REQUIRE(second.has_value());
+        CHECK(*second != *out);
+        CHECK(fs::exists(*out / "install.sh"));
     }
     SUBCASE("other bytes than the list's are refused") {
         const fs::path package = make_package(work, "1.3.0", "1.3.0");
@@ -110,19 +114,19 @@ TEST_CASE("package: a downloaded package is unpacked only as the list has it") {
         wrong[0] ^= 1;
         CHECK_FALSE(unpack_package(package, wrong, "1.3.0", app, error).has_value());
         CHECK_FALSE(error.empty());
-        CHECK_FALSE(fs::exists(app / ".unpacked-1.3.0"));
+        CHECK(fs::is_empty(app));
     }
     SUBCASE("a package of another version is refused") {
         const fs::path package = make_package(work, "1.3.0", "1.2.9");
         CHECK_FALSE(unpack_package(package, digest_of(package), "1.3.0", app, error).has_value());
         CHECK(error.find("1.2.9") != std::string::npos);
-        CHECK_FALSE(fs::exists(app / ".unpacked-1.3.0"));
+        CHECK(fs::is_empty(app));
     }
     SUBCASE("a package without one of its programs is refused") {
         const fs::path package = make_package(work, "1.3.0", "1.3.0", false);
         CHECK_FALSE(unpack_package(package, digest_of(package), "1.3.0", app, error).has_value());
         CHECK(error.find("floserver-shim") != std::string::npos);
-        CHECK_FALSE(fs::exists(app / ".unpacked-1.3.0"));
+        CHECK(fs::is_empty(app));
     }
     SUBCASE("a version that isn't x.y.z names no folder") {
         const fs::path package = make_package(work, "1.3.0", "1.3.0");

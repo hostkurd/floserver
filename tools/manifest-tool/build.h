@@ -41,9 +41,11 @@ struct BuildOptions {
     // The project templates (D9): a JSON array, normally the built-in
     // templates.json. Each one's runtimes must be in the list.
     std::string templates_json = "[]";
-    // The "What's new" page (https), for the installer's and the Linux
-    // package's "notes_url"; empty for none.
+    // The installer's "What's new" page (https), for its "notes_url"; empty for none.
     std::string app_notes_url;
+    // ...and the Linux package's (each file keeps its own: they may be
+    // different versions).
+    std::string linux_app_notes_url;
 };
 
 struct BuildResult {

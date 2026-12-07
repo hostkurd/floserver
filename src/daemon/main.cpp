@@ -659,9 +659,14 @@ struct Service {
         }
         if (r.method == "updates.check") {
             std::string error;
-            if (!updates->check(error)) {
+            std::uint64_t wait_for = 0;
+            if (!updates->check(error, &wait_for)) {
                 return protocol::make_error(r.id, "updates_unavailable", error);
             }
+            // flo update waits until "checks" gets here (D36.13).
+            json reply = updates->status();
+            reply["wait_for"] = wait_for;
+            return protocol::make_result(r.id, reply);
         }
         return protocol::make_result(r.id, updates->status());
     }

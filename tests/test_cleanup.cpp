@@ -86,6 +86,9 @@ TEST_CASE("cleanup: list_paths takes every CDN address, and fails when an entry 
     CHECK(list_paths(live, "https://cdn.floserver.org") ==
           std::vector<std::string>{kWin8513, "app/0.9.1/FloServer-0.9.1-x64.msi",
                                    "app/0.9.1/FloServer-0.9.1-linux-x64.tar.gz"});
+    live.app_urls = {"https://cdn.floserver.org/app/0.9.1/FloServer-0.9.1-macos-arm64.dmg"};
+    CHECK(list_paths(live, "https://cdn.floserver.org").value_or(std::vector<std::string>{}).back() ==
+          "app/0.9.1/FloServer-0.9.1-macos-arm64.dmg");
     live.app->urls = {"https://github.com/x.msi"};
     CHECK_FALSE(list_paths(live, "https://cdn.floserver.org"));
 

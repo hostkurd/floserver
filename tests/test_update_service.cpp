@@ -150,8 +150,10 @@ nlohmann::json check_and_wait(UpdateService& u, const char* state) {
 nlohmann::json check_finished(UpdateService& u) {
     const auto before = u.status()["checks"].get<std::uint64_t>();
     std::string error;
-    REQUIRE(u.check(error));
-    return wait_until(u, [before](const nlohmann::json& s) { return s["checks"].get<std::uint64_t>() > before; });
+    std::uint64_t wait_for = 0;
+    REQUIRE(u.check(error, &wait_for));
+    CHECK(wait_for == before + 1);  // nothing under way here
+    return wait_until(u, [wait_for](const nlohmann::json& s) { return s["checks"].get<std::uint64_t>() >= wait_for; });
 }
 
 }  // namespace

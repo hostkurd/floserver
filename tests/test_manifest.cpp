@@ -492,7 +492,7 @@ nlohmann::json linux_app_entry() {
 TEST_CASE("apps (D36.13): the Linux package, beside the Windows installer") {
     nlohmann::json doc = good_doc();
     doc["app"] = app_entry();
-    doc["apps"] = {linux_app_entry()};
+    doc["apps"] = nlohmann::json::array({linux_app_entry()});  // {x} alone is x itself on some compilers
     const auto r = open_signed(doc);
     REQUIRE(r.manifest.has_value());
     CHECK(r.warnings.empty());
@@ -510,6 +510,14 @@ TEST_CASE("apps (D36.13): the Linux package, beside the Windows installer") {
     CHECK(app_for(*r.manifest, kAppPlatformLinux)->version == "1.3.0");
     CHECK(app_for(*r.manifest, "macos-arm64") == nullptr);
     CHECK(app_for(*r.manifest, "") == nullptr);
+
+    // "app" is Windows' only: a Linux package there is skipped.
+    nlohmann::json misplaced = good_doc();
+    misplaced["app"] = linux_app_entry();
+    const auto skipped = open_signed(misplaced);
+    REQUIRE(skipped.manifest.has_value());
+    CHECK_FALSE(skipped.manifest->app.has_value());
+    CHECK(skipped.warnings.size() == 1);
 
     // Without the Windows one, the Linux one still reads.
     doc.erase("app");
